@@ -4524,8 +4524,14 @@ export class Player {
       this.track && !this.isPaused
         ? this._getAudioStream()?.getAudioVisualization?.()
         : null
+    const audioProcessing =
+      this.track &&
+      this.nodelink.options.playback.audio?.protected?.telemetry === true
+        ? this._getAudioStream()?.getAudioProcessingTelemetry?.()
+        : null
     return {
       ...(visualization ? { visualization } : {}),
+      ...(audioProcessing ? { audioProcessing } : {}),
       guildId: this.guildId,
       track: this.track,
       volume: this.volumePercent,

@@ -59,6 +59,7 @@ import {
   OpusPassthroughTransform
 } from './OpusPassthrough.ts'
 import { VolumeTransformer } from './VolumeTransformer.ts'
+import { protectedProcessingOptions } from './protectedProcessingOptions.ts'
 import {
   CrossfadeController,
   type CrossfadePrepareOptions
@@ -2871,7 +2872,11 @@ class StreamAudioResource extends BaseAudioResource {
         processingMode === 'protected'
           ? 0
           : nodelink.options.playback.audio?.lookaheadMs,
-      gateThresholdLUFS: nodelink.options.playback.audio?.gateThresholdLUFS
+      gateThresholdLUFS: nodelink.options.playback.audio?.gateThresholdLUFS,
+      targetLoudnessLufs:
+        processingMode === 'protected'
+          ? protectedProcessingOptions(nodelink.options.playback.audio?.protected).targetLoudnessLufs
+          : undefined
     })
     const silenceDetector =
       enableCrossfade || nodelink.options.playback.audio?.automix?.enabled
@@ -2967,8 +2972,9 @@ class StreamAudioResource extends BaseAudioResource {
     }
 
     if (processingMode === 'protected') {
-      protectedOutput = new ProtectedLimiterOutput(() =>
-        volumeTransformer.getRequestedVolume()
+      protectedOutput = new ProtectedLimiterOutput(
+        () => volumeTransformer.getRequestedVolume(),
+        nodelink.options.playback.audio?.protected
       )
       this.protectedLimiterOutput = protectedOutput
       streams.push(protectedOutput)

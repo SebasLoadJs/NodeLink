@@ -1435,6 +1435,7 @@ export interface NodelinkConfig {
       processingMode?: AudioProcessingMode
       /** Optional bounded PCM visualization snapshots. */
       visualization?: boolean
+      protected?: import('../../playback/processing/protectedProcessingOptions.ts').ProtectedProcessingOptions
       quality: string
       encryption: string
       resamplingQuality: string
