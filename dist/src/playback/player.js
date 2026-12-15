@@ -9,7 +9,7 @@ import { latestIcyMetadata } from './icyMetadata.js';
 import { AutoMixRegistry } from './processing/AutoMixRegistry.js';
 import { resolveAudioProcessingMode } from './processing/audioContract.js';
 import { DuckingController } from './processing/DuckingController.js';
-import { TransitionProfileCache } from './processing/MusicalAnalyzer.js';
+import { safeAutoMixEnd, TransitionProfileCache } from './processing/MusicalAnalyzer.js';
 let createAudioResource = null;
 let createSeekeableAudioResource = null;
 const trackFinishMemoryTraceEnabled = process.env.NODELINK_TRACK_FINISH_MEMORY_TRACE?.toLowerCase() === 'true';
@@ -3551,12 +3551,7 @@ export class Player {
         if (!Number.isFinite(total) || total <= 0)
             return false;
         const cachedProfile = TransitionProfileCache.get(this.track.info.identifier);
-        if (cachedProfile?.outroProfile?.naturalOutroPointMs &&
-            cachedProfile.outroProfile.naturalOutroPointMs > 0 &&
-            cachedProfile.outroProfile.naturalOutroPointMs < total &&
-            !(this.track.endTime && this.track.endTime > 0)) {
-            total = cachedProfile.outroProfile.naturalOutroPointMs;
-        }
+        total = safeAutoMixEnd(total, this.track, cachedProfile);
         const currentPosition = _startPosition ?? this._realPosition();
         const remainingMs = Math.max(0, total - currentPosition);
         const crossfadeDurationMs = config.duration || 6000;
@@ -3684,12 +3679,7 @@ export class Player {
         if (!Number.isFinite(total) || total <= 0)
             return false;
         const cachedProfile = TransitionProfileCache.get(this.track.info.identifier);
-        if (cachedProfile?.outroProfile?.naturalOutroPointMs &&
-            cachedProfile.outroProfile.naturalOutroPointMs > 0 &&
-            cachedProfile.outroProfile.naturalOutroPointMs < total &&
-            !(this.track.endTime && this.track.endTime > 0)) {
-            total = cachedProfile.outroProfile.naturalOutroPointMs;
-        }
+        total = safeAutoMixEnd(total, this.track, cachedProfile);
         const position = startPosition ?? this._realPosition();
         const duration = Math.min(config.duration, Math.max(1, total - position));
         const selectionWindow = getCrossfadeSelectionWindowMs(duration);
