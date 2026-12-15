@@ -289,7 +289,7 @@ export default abstract class BaseCacheManager<T = unknown> {
       if (!row) continue
       try {
         const parsed = JSON.parse(row.value) as T
-        this.cache.set(row.key, {
+        this._insertHotCache(row.key, {
           value: parsed,
           createdAt: row.created_at,
           updatedAt: row.updated_at,
@@ -513,10 +513,16 @@ export default abstract class BaseCacheManager<T = unknown> {
   }
 
   private _insertHotCache(key: string, entry: BaseCacheEntry<T>): void {
-    if (this.maxHotEntries <= 0) return
-    if (this.cache.size >= this.maxHotEntries && !this.cache.has(key)) {
+    const limit = this.maxEntries > 0
+      ? Math.min(this.maxHotEntries, this.maxEntries)
+      : this.maxHotEntries
+    if (limit <= 0) return
+    // Refresh write recency, not just read recency.
+    this.cache.delete(key)
+    while (this.cache.size >= limit) {
       const oldestKey = this.cache.keys().next().value
-      if (oldestKey !== undefined) this.cache.delete(oldestKey)
+      if (oldestKey === undefined) break
+      this.cache.delete(oldestKey)
     }
     this.cache.set(key, entry)
   }
@@ -526,7 +532,7 @@ export default abstract class BaseCacheManager<T = unknown> {
     let expiredCount = 0
 
     for (const [key, entry] of this.cache.entries()) {
-      if (entry.expiresAt && now > entry.expiresAt) {
+      if (entry.expiresAt !== null && now >= entry.expiresAt) {
         this.cache.delete(key)
         expiredCount++
       }
@@ -555,12 +561,16 @@ export default abstract class BaseCacheManager<T = unknown> {
       if (!this.stmtPurgeExcess) {
         this.stmtPurgeExcess = this.db.prepare(`
           DELETE FROM ${this.tableName} WHERE key NOT IN (
-            SELECT key FROM ${this.tableName} ORDER BY updated_at DESC LIMIT ?
+            SELECT key FROM ${this.tableName} ORDER BY updated_at DESC, key ASC LIMIT ?
           )
         `)
       }
       const info = this.stmtPurgeExcess.run(this.maxEntries)
-      return Number(info.changes)
+      const removed = Number(info.changes)
+      // PRAGMA data_version does not change for our own writes.
+      // Invalidate local copies after eviction on the shared connection.
+      if (removed > 0) this.cache.clear()
+      return removed
     } catch {
       return 0
     }
