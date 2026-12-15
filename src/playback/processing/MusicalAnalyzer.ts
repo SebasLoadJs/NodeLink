@@ -23,8 +23,12 @@
  * @see LICENSE
  */
 
+import type { PlayerTrack } from '../../typings/playback/player.types.ts'
 import type { FadeCurve } from '../../typings/playback/processing.types.ts'
-import type { MusicalBandEnergy } from '../../typings/playback/progressiveAnalysis.types.ts'
+import type {
+  MusicalBandEnergy,
+  TemporalFeaturePoint
+} from '../../typings/playback/progressiveAnalysis.types.ts'
 
 export type { MusicalBandEnergy } from '../../typings/playback/progressiveAnalysis.types.ts'
 
@@ -811,6 +815,11 @@ export interface IntroBoundary {
   }
 }
 
+export interface ConfirmedSilentOutro {
+  identity: string
+  startMs: number
+}
+
 /** Energy and structure profile of a track's outro region. */
 export interface OutroProfile {
   analyzedWindowStartMs: number
@@ -818,6 +827,7 @@ export interface OutroProfile {
   analysisConfidence: number
   energyDecayStartMs: number
   naturalOutroPointMs: number
+  confirmedSilentOutro?: ConfirmedSilentOutro | undefined
   /** Voice-specific end marker; 0 when only the energy heuristic is available. */
   vocalEndMs: number
   /** Phrase-specific end marker; 0 when only the energy heuristic is available. */
@@ -853,6 +863,92 @@ export interface TrackPreAnalysisProfile {
   introProfile: IntroBoundary | null
 
   durationMs: number
+}
+
+/** A heuristic decay point is not proof of silence at the end of the track. */
+function outroTrackIdentity(track: PlayerTrack): string {
+  return JSON.stringify([
+    track.info.sourceName,
+    track.info.identifier,
+    track.audioTrackId ?? track.info.audioTrackId ?? null,
+    track.info.length
+  ])
+}
+
+/** Records a contiguous, observed quiet tail reaching the nominal media end. */
+export function confirmSilentOutro(
+  track: PlayerTrack,
+  points: readonly TemporalFeaturePoint[],
+  analyzedEndMs: number
+): ConfirmedSilentOutro | undefined {
+  const duration = track.info.length
+  const last = points.at(-1)
+  if (
+    track.info.isStream ||
+    !Number.isFinite(duration) ||
+    duration <= 0 ||
+    !Number.isFinite(analyzedEndMs) ||
+    analyzedEndMs < duration ||
+    analyzedEndMs > duration + 20 ||
+    !last ||
+    !Number.isFinite(last.timestampMs) ||
+    last.timestampMs >= duration ||
+    last.timestampMs + 20 < duration
+  ) return undefined
+
+  const quiet = (point: TemporalFeaturePoint) =>
+    point.isSilence &&
+    Number.isFinite(point.rms) && point.rms >= 0 && point.rms <= 0.004 &&
+    Number.isFinite(point.peak) && point.peak >= 0 && point.peak <= 0.015
+
+  let start = last.timestampMs
+  if (!quiet(last)) return undefined
+  for (let i = points.length - 2; i >= 0; i--) {
+    const point = points[i]
+    if (!point || !Number.isFinite(point.timestampMs)) return undefined
+    const gap = start - point.timestampMs
+    if (gap < 19 || gap > 21) return undefined
+    if (!quiet(point)) {
+      // Require an actual audible-to-quiet boundary, not an all-silent window.
+      if (
+        point.isSilence || !Number.isFinite(point.rms) || point.rms <= 0.004 ||
+        start <= 0 || duration - start < 800 || duration - start > 15000
+      ) return undefined
+      return { identity: outroTrackIdentity(track), startMs: start }
+    }
+    start = point.timestampMs
+  }
+  return undefined
+}
+
+/** Only validated silence, never heuristic decay, may shorten scheduling. */
+export function safeAutoMixEnd(
+  total: number,
+  track: PlayerTrack,
+  profile: TrackPreAnalysisProfile | null
+): number {
+  const outro = profile?.outroProfile
+  const proof = outro?.confirmedSilentOutro
+  if (
+    (track.endTime !== undefined && track.endTime > 0) ||
+    track.info.isStream ||
+    !Number.isFinite(total) || total <= 0 ||
+    total !== track.info.length ||
+    profile?.durationMs !== total ||
+    !outro || !proof ||
+    proof.identity !== outroTrackIdentity(track) ||
+    !Number.isFinite(outro.analysisConfidence) ||
+    outro.analysisConfidence < 0.75 ||
+    !Number.isFinite(outro.analyzedWindowStartMs) ||
+    !Number.isFinite(outro.analyzedWindowEndMs) ||
+    !Number.isFinite(proof.startMs) ||
+    proof.startMs <= 0 ||
+    proof.startMs < outro.analyzedWindowStartMs ||
+    outro.analyzedWindowEndMs < total ||
+    total - proof.startMs < 800 ||
+    total - proof.startMs > 15000
+  ) return total
+  return proof.startMs
 }
 
 import { AutoMixCacheManager } from './AutoMixCacheManager.ts'
