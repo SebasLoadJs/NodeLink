@@ -27,6 +27,7 @@ const CLEANUP_INTERVAL = 30000
  */
 class BufferPool {
   private pools: Map<number, Buffer[]>
+  private readonly checkedOut = new WeakSet<Buffer>()
   private totalBytes: number
   private cleanupInterval: NodeJS.Timeout
   private acquireCalls: number
@@ -87,11 +88,15 @@ class BufferPool {
       if (buffer) {
         this.reuseHits++
         this.totalBytes -= alignedSize
+        if (pool.length === 0) this.pools.delete(alignedSize)
+        this.checkedOut.add(buffer)
         return buffer
       }
     }
     this.newAllocs++
-    return Buffer.allocUnsafe(alignedSize)
+    const buffer = Buffer.allocUnsafe(alignedSize)
+    this.checkedOut.add(buffer)
+    return buffer
   }
 
   /**
@@ -102,7 +107,11 @@ class BufferPool {
   public release(buffer: Buffer): void {
     this.lastActivityAt = Date.now()
     this.releaseCalls++
-    if (!Buffer.isBuffer(buffer)) return
+    // Only accept a live checkout, never a foreign buffer or a second release.
+    if (!Buffer.isBuffer(buffer) || !this.checkedOut.delete(buffer)) {
+      this.rejectedReleases++
+      return
+    }
 
     const size = buffer.length
 
