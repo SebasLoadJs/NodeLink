@@ -13,6 +13,7 @@ type Artist = {
 type Album = {
   id?: number | string
   title?: string
+  release_date?: string
   cover_xl?: string | null
   cover_big?: string | null
   cover_medium?: string | null
@@ -48,6 +49,7 @@ export function buildDeezerMedia(
     artist?: Artist | null
     contributors?: Artist[] | null
     album?: Album | null
+    release_date?: string
   },
   isrc?: string | null
 ) {
@@ -84,6 +86,7 @@ export function buildDeezerMedia(
   }
   return buildTrackMedia('deezer', {
     identifiers: { isrc },
+    releaseDate: item.release_date,
     artists: [...artists.values()],
     credits: contributors.map((artist) => ({
       name: artist?.name,
@@ -92,6 +95,7 @@ export function buildDeezerMedia(
     album: {
       id: item.album?.id,
       name: item.album?.title,
+      releaseDate: item.album?.release_date,
       artwork: [
         item.album?.cover_xl,
         item.album?.cover_big,

@@ -5,6 +5,7 @@ import {
   type MediaColors,
   mediaDetails,
   normalizeMediaPalette,
+  normalizeReleaseDate,
   type TrackMediaMetadata,
   mediaUrl as webUrl
 } from './trackMedia.ts'
@@ -23,6 +24,8 @@ type AlbumInput = {
   uri?: string
   images?: ImageInput[]
   coverArt?: { sources?: ImageInput[] }
+  release_date?: string
+  release_date_precision?: string
 }
 type SpotifyMediaInput = {
   artists?: ArtistInput[] | { items: ArtistInput[] }
@@ -86,15 +89,17 @@ export function buildSpotifyMedia(
   if (artwork.length === 0 && fallback) artwork.push({ url: fallback })
   const id = album ? providerId(album, 'album') : undefined
   const name = typeof album?.name === 'string' ? album.name.trim() : undefined
+  const releaseDate = normalizeReleaseDate(album?.release_date, album?.release_date_precision)
   return {
     provider: 'spotify',
     artists,
     ...mediaDetails({ identifiers: item.externalIds ?? item.external_ids }),
-    ...(name || id || artwork.length
+    ...(name || id || artwork.length || releaseDate
       ? {
           album: {
             ...(name ? { name } : {}),
             ...(id ? { id } : {}),
+            ...(releaseDate ? { releaseDate } : {}),
             ...(artwork.length ? { artwork } : {})
           }
         }

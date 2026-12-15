@@ -30,6 +30,30 @@ export function normalizeMediaImages(input = []) {
     }
     return [...result.values()];
 }
+/** Preserve supplied date precision and reject impossible calendar dates. */
+export function normalizeReleaseDate(value, precision) {
+    if (typeof value !== 'string')
+        return undefined;
+    const match = /^(\d{4})(?:-(\d{2})(?:-(\d{2}))?)?$/.exec(value.trim());
+    if (!match)
+        return undefined;
+    const year = Number(match[1]);
+    const month = match[2] === undefined ? undefined : Number(match[2]);
+    const day = match[3] === undefined ? undefined : Number(match[3]);
+    if (year < 1 || (month !== undefined && (month < 1 || month > 12)))
+        return undefined;
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    if (day !== undefined && (day < 1 || month === undefined ||
+        day > ([31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1] ?? 0)))
+        return undefined;
+    if (precision === 'year')
+        return match[1];
+    if (precision === 'month')
+        return month === undefined ? undefined : match[1] + '-' + match[2];
+    if (precision === 'day' && day === undefined)
+        return undefined;
+    return match[0];
+}
 function normalizeEntity(input) {
     const name = typeof input.name === 'string' ? input.name.trim() : undefined;
     const id = typeof input.id === 'string' || typeof input.id === 'number'
@@ -154,7 +178,9 @@ export function buildTrackMedia(provider, input) {
         if (artist.name)
             artists.push({ ...artist, name: artist.name });
     }
-    const album = input.album ? normalizeEntity(input.album) : undefined;
+    const albumDate = normalizeReleaseDate(input.album?.releaseDate);
+    const releaseDate = normalizeReleaseDate(input.releaseDate);
+    const album = input.album ? { ...normalizeEntity(input.album), ...(albumDate ? { releaseDate: albumDate } : {}) } : undefined;
     const motionUrl = mediaUrl(input.motionArtworkUrl);
     const artwork = normalizeMediaImages(input.artwork);
     const channel = input.channel ? normalizeEntity(input.channel) : undefined;
@@ -162,6 +188,7 @@ export function buildTrackMedia(provider, input) {
         provider,
         artists,
         ...mediaDetails(input),
+        ...(releaseDate ? { catalog: { releaseDate } } : {}),
         ...(album && Object.keys(album).length ? { album } : {}),
         ...(motionUrl ? { motionArtwork: { url: motionUrl } } : {}),
         ...(artwork.length ? { artwork } : {}),

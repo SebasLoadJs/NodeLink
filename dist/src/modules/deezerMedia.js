@@ -46,6 +46,7 @@ export function buildDeezerMedia(item, isrc) {
     }
     return buildTrackMedia('deezer', {
         identifiers: { isrc },
+        releaseDate: item.release_date,
         artists: [...artists.values()],
         credits: contributors.map((artist) => ({
             name: artist?.name,
@@ -54,6 +55,7 @@ export function buildDeezerMedia(item, isrc) {
         album: {
             id: item.album?.id,
             name: item.album?.title,
+            releaseDate: item.album?.release_date,
             artwork: [
                 item.album?.cover_xl,
                 item.album?.cover_big,

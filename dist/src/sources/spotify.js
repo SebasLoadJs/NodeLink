@@ -1282,7 +1282,7 @@ export default class SpotifySource {
             if (items.length === 0)
                 break;
             for (const it of items) {
-                const track = this._buildTrack({ ...it, album: { images: res.images, name: res.name } }, res.images?.[0]?.url || null);
+                const track = this._buildTrack({ ...it, album: { images: res.images, name: res.name, id: res.id, release_date: res.release_date, release_date_precision: res.release_date_precision } }, res.images?.[0]?.url || null);
                 if (track)
                     tracks.push(track);
                 if (tracks.length >= maxTracks)

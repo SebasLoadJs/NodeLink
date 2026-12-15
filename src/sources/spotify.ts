@@ -1568,7 +1568,7 @@ export default class SpotifySource implements SourceInstance {
 
       for (const it of items) {
         const track = this._buildTrack(
-          { ...it, album: { images: res.images, name: res.name } },
+          { ...it, album: { images: res.images, name: res.name, id: res.id, release_date: res.release_date, release_date_precision: res.release_date_precision } },
           res.images?.[0]?.url || null
         )
         if (track) tracks.push(track)

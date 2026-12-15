@@ -178,6 +178,7 @@ interface DeezerArtistSummary {
  * Minimal Deezer album payload used by track and collection builders.
  */
 interface DeezerAlbumSummary {
+  release_date?: string
   cover_small?: string | null
   /**
    * Stable Deezer album identifier.
@@ -209,6 +210,7 @@ interface DeezerAlbumSummary {
  * Unified Deezer entity shape used across public API responses.
  */
 interface DeezerEntity {
+  release_date?: string
   /**
    * Stable Deezer entity identifier.
    */
