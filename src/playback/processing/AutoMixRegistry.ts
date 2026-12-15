@@ -524,7 +524,7 @@ export class AutoMixRegistry {
         (resolve) => {
           let finished = false
           let analysisStarted = false
-          let streamEnd: 'eof' | 'error' | undefined
+          let streamEnd: 'eof' | undefined
           let streamSafetyTimer: NodeJS.Timeout | null = null
           let resumeTimer: NodeJS.Timeout | null = null
 
@@ -562,6 +562,7 @@ export class AutoMixRegistry {
             stream.removeListener('data', onData)
             stream.removeListener('end', onEnd)
             stream.removeListener('error', onError)
+            stream.removeListener('close', onClose)
             abortController.signal.removeEventListener('abort', onAbort)
           }
 
@@ -597,7 +598,15 @@ export class AutoMixRegistry {
             stoppedEarly = streamEnd === undefined && bytesRead >= expectedBytes
             analyzeStart = performance.now()
 
-            if (bytesRead === 0) {
+            if (
+              abortController.signal.aborted ||
+              bytesRead === 0 ||
+              (bytesRead < expectedBytes &&
+                (streamEnd !== 'eof' ||
+                  trackLength <= 0 ||
+                  windowStartMs + framesToMediaMs(Math.floor(bytesRead / 4), 48000) <
+                    trackLength))
+            ) {
               finish(null)
               return
             }
@@ -784,21 +793,20 @@ export class AutoMixRegistry {
             completeAnalysis()
           }
 
-          const onError = () => {
-            streamEnd = 'error'
-            completeAnalysis()
-          }
+          const onError = () => finish(null)
+          const onClose = () => finish(null)
 
           const onAbort = () => finish(null)
 
           stream.on('data', onData)
           stream.once('end', onEnd)
           stream.once('error', onError)
+          stream.once('close', onClose)
           abortController.signal.addEventListener('abort', onAbort, {
             once: true
           })
           streamSafetyTimer = setTimeout(
-            completeAnalysis,
+            () => finish(null),
             paceDelayMs <= 0 ? 7000 : 25000
           )
           streamSafetyTimer.unref?.()
