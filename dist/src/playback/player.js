@@ -134,6 +134,7 @@ export class Player {
     _playbackRevision = 0;
     _isSeeking = false;
     _isStopping = false;
+    _voiceReconnectPending = false;
     _pausedAtPosition = undefined;
     stuckRecoveryCount = 0;
     _positionAtRecoveryStart = 0;
@@ -469,10 +470,14 @@ export class Player {
         }
         if (state.status === 'connected') {
             logger('info', 'Player', `Voice connection established for guild ${this.guildId} in session ${this.session.id}`);
-            this.emitEvent(GatewayEvents.PLAYER_CONNECTED, {
-                guildId: this.guildId,
-                voice: structuredClone(this.voice)
-            });
+            const notifyConnected = previousStatus !== 'connected' || this._voiceReconnectPending;
+            this._voiceReconnectPending = false;
+            if (notifyConnected) {
+                this.emitEvent(GatewayEvents.PLAYER_CONNECTED, {
+                    guildId: this.guildId,
+                    voice: structuredClone(this.voice)
+                });
+            }
             /* INFO: The connect callback can already have started the packet timer. */
             if (this.track &&
                 !this.isPaused &&
@@ -487,12 +492,11 @@ export class Player {
             }
         }
         else if (state.status === 'connecting') {
-            if (previousStatus !== 'disconnected' || this.connection?.audioStream) {
+            if (previousStatus === 'connected' ||
+                this._voiceReconnectPending ||
+                this.connection?.audioStream) {
                 logger('info', 'Player', `Voice connection is reconnecting for guild ${this.guildId}`);
-                this.emitEvent(GatewayEvents.PLAYER_RECONNECTING, {
-                    guildId: this.guildId,
-                    voice: structuredClone(this.voice)
-                });
+                this._emitVoiceReconnecting();
             }
         }
         else if (state.status === 'disconnected') {
@@ -528,6 +532,15 @@ export class Player {
         this._sendUpdate();
         if (crossedConnectedBoundary)
             this._stuckTime = 0;
+    }
+    _emitVoiceReconnecting() {
+        if (this._voiceReconnectPending)
+            return;
+        this._voiceReconnectPending = true;
+        this.emitEvent(GatewayEvents.PLAYER_RECONNECTING, {
+            guildId: this.guildId,
+            voice: structuredClone(this.voice)
+        });
     }
     /**
      * Handles player state changes emitted by the voice connection.
@@ -659,10 +672,7 @@ export class Player {
         }
         else if (state.status === 'idle' && state.reason === 'reconnecting') {
             logger('info', 'Player', `Voice library reports reconnecting for guild ${this.guildId}`);
-            this.emitEvent(GatewayEvents.PLAYER_RECONNECTING, {
-                guildId: this.guildId,
-                voice: structuredClone(this.voice)
-            });
+            this._emitVoiceReconnecting();
         }
     }
     /**
@@ -3206,8 +3216,9 @@ export class Player {
             timers.trackEnd = null;
         }
         if (action === 'trackEndSchedule') {
-            if (!this.track?.info)
+            if (!this.track?.info || this.isPaused)
                 return false;
+            const scheduledTrack = this.track;
             const endTime = this.track.endTime;
             const hasEndTime = endTime !== undefined && endTime > 0;
             const total = hasEndTime ? endTime : this.track.info.length || 0;
@@ -3233,6 +3244,9 @@ export class Player {
                 this._snapshotPosition();
             }
             timers.trackEnd = setTimeout(() => {
+                timers.trackEnd = null;
+                if (this.isPaused || this.track !== scheduledTrack)
+                    return;
                 const stream = this.connection?.audioStream;
                 if (stream) {
                     if (hasFade && teSection) {
@@ -3256,15 +3270,17 @@ export class Player {
                     }
                     if (fadeType !== 'volume' && hasFade) {
                         const safetyTimeout = fadeDuration * 2 + 1500;
-                        const trackId = this.track?.info.identifier;
-                        setTimeout(() => {
-                            if (this.track?.info.identifier === trackId &&
+                        timers.trackEnd = setTimeout(() => {
+                            timers.trackEnd = null;
+                            if (this.track === scheduledTrack &&
+                                !this.isPaused &&
                                 !this.isUpdatingTrack &&
                                 !this._isStopping) {
                                 logger('debug', 'Player', `Safety stop triggered for guild ${this.guildId} after long fade-out ramp.`);
                                 this.connection?.stop(EndReasons.FINISHED);
                             }
-                        }, safetyTimeout).unref?.();
+                        }, safetyTimeout);
+                        timers.trackEnd.unref?.();
                     }
                     else if (fadeDuration === 0) {
                         if (this.track && !this.isUpdatingTrack && !this._isStopping) {
@@ -3273,20 +3289,18 @@ export class Player {
                         }
                     }
                     else {
-                        const trackId = this.track?.info.identifier;
-                        setTimeout(() => {
-                            if (this.track?.info.identifier === trackId &&
+                        timers.trackEnd = setTimeout(() => {
+                            timers.trackEnd = null;
+                            if (this.track === scheduledTrack &&
+                                !this.isPaused &&
                                 !this.isUpdatingTrack &&
                                 !this._isStopping) {
                                 logger('debug', 'Player', `Track end after volume fade for guild ${this.guildId}`);
                                 this.connection?.stop(EndReasons.FINISHED);
                             }
-                        }, fadeDuration + 100).unref?.();
+                        }, fadeDuration + 100);
+                        timers.trackEnd.unref?.();
                     }
-                }
-                if (timers.trackEnd) {
-                    clearTimeout(timers.trackEnd);
-                    timers.trackEnd = null;
                 }
             }, delay);
             timers.trackEnd.unref?.();
