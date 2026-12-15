@@ -234,20 +234,7 @@ export default class WorkerManager {
             getLiveWorkerIds: () => this.workers
                 .filter((w) => w.isConnected() && w.ready)
                 .map((w) => w.id),
-            getBestTargetWorkerId: (excludeWorkerId) => {
-                let best = null;
-                let minLoad = Number.POSITIVE_INFINITY;
-                for (const w of this.workers) {
-                    if (w.id === excludeWorkerId || !w.isConnected())
-                        continue;
-                    const load = this.workerLoad.get(w.id) || 0;
-                    if (load < minLoad) {
-                        minLoad = load;
-                        best = w;
-                    }
-                }
-                return best ? best.id : null;
-            },
+            getBestTargetWorkerId: (excludeWorkerId) => this._getFailoverTargetWorkerId(excludeWorkerId),
             isWorkerHealthyForHandback: (workerId) => {
                 const w = this.workersById.get(workerId);
                 return Boolean(w && w.isConnected() && w.ready && !this.isDestroying);
@@ -1182,6 +1169,23 @@ export default class WorkerManager {
         }
         this.assignGuildToWorker(playerKey, bestWorker);
         return bestWorker;
+    }
+    /** Failover must use ready workers and the same pressure model as placement. */
+    _getFailoverTargetWorkerId(excludeWorkerId) {
+        if (this.isDestroying)
+            return null;
+        let best = null;
+        let minCost = Number.POSITIVE_INFINITY;
+        for (const worker of this.workers) {
+            if (worker.id === excludeWorkerId || !worker.isConnected() || !worker.ready)
+                continue;
+            const cost = this._calculateWorkerCost(worker.id);
+            if (cost < minCost) {
+                minCost = cost;
+                best = worker;
+            }
+        }
+        return best?.id ?? null;
     }
     getBestWorker() {
         if (this.workers.length === 0) {
