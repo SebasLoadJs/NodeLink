@@ -134,6 +134,7 @@ export class Player {
     _playbackRevision = 0;
     _isSeeking = false;
     _isStopping = false;
+    _terminalFailureTrack = null;
     _pausedAtPosition = undefined;
     stuckRecoveryCount = 0;
     _positionAtRecoveryStart = 0;
@@ -671,7 +672,8 @@ export class Player {
     _onError(error) {
         if (this.destroying)
             return;
-        if (this.track) {
+        if (this.track && this._terminalFailureTrack !== this.track) {
+            const failedTrack = this.track;
             let severity = 'fault';
             let cause = 'UNKNOWN_ERROR';
             let shouldStop = true;
@@ -740,9 +742,10 @@ export class Player {
                 }
             });
             this.nodelink.pluginManager?.callHook('onTrackException', this.guildId, this.track, { message: error.message, severity, cause });
-            if (shouldStop) {
-                this._emitTrackEnd(EndReasons.LOAD_FAILED);
-                this.stop();
+            if (shouldStop && this.track === failedTrack) {
+                this._emitTrackEnd(EndReasons.LOAD_FAILED, {}, true);
+                if (this.track === failedTrack)
+                    this.stop();
             }
         }
     }
@@ -750,6 +753,7 @@ export class Player {
      * Resets track and lyric state after a track ends.
      */
     _resetTrack() {
+        this._terminalFailureTrack = null;
         this._preloadGeneration += 1;
         this._cancelPlaybackOpening();
         this._isStopping = false;
@@ -905,7 +909,11 @@ export class Player {
     /**
      * Emits TRACK_END event and cleans up mixer layers.
      */
-    _emitTrackEnd(reason, extra = {}) {
+    _emitTrackEnd(reason, extra = {}, terminalFailure = false) {
+        if (this.track && this._terminalFailureTrack === this.track)
+            return;
+        if (terminalFailure)
+            this._terminalFailureTrack = this.track;
         const trackToEmit = this.holoTrack || this.track;
         this.emitEvent(GatewayEvents.TRACK_END, {
             track: trackToEmit,
