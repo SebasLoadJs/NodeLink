@@ -126,6 +126,8 @@ export class AutoMixRegistry {
      * budget enforcement.
      */
     async requestOutroAnalysis(options) {
+        if (options.signal?.aborted)
+            return null;
         const trackId = options.track.info.identifier;
         const windowDurationMs = Math.max(1, options.windowDurationMs ?? 25000);
         const trackLength = options.track.info.length || 0;
@@ -135,13 +137,13 @@ export class AutoMixRegistry {
             Math.round(windowStartMs),
             Math.round(windowDurationMs)
         ].join(':');
-        const attachCompletion = (promise) => options.onComplete
-            ? promise.then((profile) => {
-                if (profile)
-                    options.onComplete?.(profile);
-                return profile;
-            })
-            : promise;
+        const attachCompletion = (promise) => promise.then((profile) => {
+            if (options.signal?.aborted)
+                return null;
+            if (profile)
+                options.onComplete?.(profile);
+            return profile;
+        });
         const cached = TransitionProfileCache.get(trackId);
         if (cached &&
             this.isProfileReusable(cached, windowStartMs, windowDurationMs, options.priority)) {
@@ -158,8 +160,7 @@ export class AutoMixRegistry {
                     100) / 100,
                 reusedForDecision: true
             });
-            options.onComplete?.(cached);
-            return cached;
+            return attachCompletion(Promise.resolve(cached));
         }
         const inFlight = this.inFlightJobs.get(deduplicationKey);
         if (inFlight) {
@@ -240,7 +241,7 @@ export class AutoMixRegistry {
         this.queuedJobs.set(deduplicationKey, queuedJob);
         this._enqueueJob(queuedJob);
         this._processQueue();
-        return promise;
+        return attachCompletion(promise);
     }
     _enqueueJob(job) {
         const index = this.queue.findIndex((j) => PRIORITY_ORDER[j.priority] > PRIORITY_ORDER[job.priority]);
@@ -578,7 +579,6 @@ export class AutoMixRegistry {
             const decodeMs = analyzeStart > 0 ? analyzeStart - decodeStart : 0;
             const analyzeMs = analyzeStart > 0 ? performance.now() - analyzeStart : 0;
             if (finalProfile) {
-                options.onComplete?.(finalProfile);
                 logger('info', 'AutoMix', `[AutoMix][Performance] Analysis completed for ${trackId}`, {
                     jobId: job.jobId,
                     trackId,
