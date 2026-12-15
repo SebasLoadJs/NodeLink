@@ -1845,54 +1845,59 @@ async function makeRequest(urlString, options = {}, nodelink) {
         return http1makeRequest(urlString, { ...options, localAddress });
     }
     return new Promise((resolve, reject) => {
-        let session;
         let responseHeadersReceived = false;
         let fallbackStarted = false;
-        let currentUrl;
-        let pooledEntry;
-        let activeReq;
-        let streamReleased = false;
-        const releaseStream = () => {
-            if (streamReleased)
+        let attemptId = 0;
+        const trySendHttp2Request = (retryCount = 0) => {
+            if (fallbackStarted || responseHeadersReceived)
                 return;
-            streamReleased = true;
-            if (pooledEntry) {
-                if (activeReq) {
-                    pooledEntry.activeRequests.delete(activeReq);
-                    activeReq = undefined;
-                }
-                pooledEntry.activeStreams = Math.max(0, pooledEntry.activeStreams - 1);
-                if (pooledEntry.closed && pooledEntry.activeStreams === 0) {
-                    if (session && !session.closed && !session.destroyed) {
-                        try {
-                            session.close();
+            const id = ++attemptId;
+            const isCurrent = () => id === attemptId && !fallbackStarted;
+            let session;
+            let currentUrl;
+            let pooledEntry;
+            let activeReq;
+            let streamReleased = false;
+            const releaseStream = () => {
+                if (streamReleased)
+                    return;
+                streamReleased = true;
+                if (pooledEntry) {
+                    if (activeReq) {
+                        pooledEntry.activeRequests.delete(activeReq);
+                        activeReq = undefined;
+                    }
+                    pooledEntry.activeStreams = Math.max(0, pooledEntry.activeStreams - 1);
+                    if (pooledEntry.closed && pooledEntry.activeStreams === 0) {
+                        if (session && !session.closed && !session.destroyed) {
+                            try {
+                                session.close();
+                            }
+                            catch { }
                         }
-                        catch { }
                     }
                 }
-            }
-        };
-        const handleHttp2Failure = (error) => {
-            // After response headers the caller owns this stream. Its source-specific
-            // recovery path, if any, must handle a later body interruption.
-            if (responseHeadersReceived || fallbackStarted)
-                return;
-            fallbackStarted = true;
-            releaseStream();
-            if (signal?.aborted) {
-                reject(signal.reason);
-                return;
-            }
-            if (isProtocolOrAlpnFailure(error)) {
-                try {
-                    const url = new URL(urlString);
-                    http2FailedHosts.add(url.host);
+            };
+            const handleHttp2Failure = (error) => {
+                // After response headers the caller owns this stream. Its source-specific
+                // recovery path, if any, must handle a later body interruption.
+                if (responseHeadersReceived || !isCurrent())
+                    return;
+                fallbackStarted = true;
+                releaseStream();
+                if (signal?.aborted) {
+                    reject(signal.reason);
+                    return;
                 }
-                catch { }
-            }
-            resolve(http1makeRequest(urlString, { ...options, localAddress }));
-        };
-        const trySendHttp2Request = (retryCount = 0) => {
+                if (isProtocolOrAlpnFailure(error)) {
+                    try {
+                        const url = new URL(urlString);
+                        http2FailedHosts.add(url.host);
+                    }
+                    catch { }
+                }
+                resolve(http1makeRequest(urlString, { ...options, localAddress }));
+            };
             try {
                 signal?.throwIfAborted();
                 currentUrl = new URL(urlString);
@@ -1905,6 +1910,7 @@ async function makeRequest(urlString, options = {}, nodelink) {
                 let reqClosed = false;
                 activeReq = {
                     onSessionError: (error) => {
+                        if (!isCurrent() || reqClosed) return;
                         if (!responseHeadersReceived) {
                             handleHttp2Failure(error);
                         }
@@ -1913,7 +1919,7 @@ async function makeRequest(urlString, options = {}, nodelink) {
                         }
                     },
                     onSessionGoaway: (_errorCode, _lastStreamID) => {
-                        if (!responseHeadersReceived && !reqClosed) {
+                        if (isCurrent() && !responseHeadersReceived && !reqClosed) {
                             reqClosed = true;
                             try {
                                 req?.close(http2.constants.NGHTTP2_CANCEL);
@@ -1967,6 +1973,7 @@ async function makeRequest(urlString, options = {}, nodelink) {
                     return;
                 }
                 const handleRequestTimeout = () => {
+                    if (!isCurrent() || reqClosed) return;
                     if (!responseHeadersReceived) {
                         if (!reqClosed) {
                             reqClosed = true;
@@ -1997,10 +2004,9 @@ async function makeRequest(urlString, options = {}, nodelink) {
                 req.on('close', releaseStream);
                 req.on('error', (err) => {
                     releaseStream();
-                    if (responseHeadersReceived)
+                    if (responseHeadersReceived || !isCurrent() || reqClosed)
                         return;
-                    if (!reqClosed)
-                        reqClosed = true;
+                    reqClosed = true;
                     if (signal?.aborted) {
                         handleHttp2Failure(err);
                         return;
@@ -2019,6 +2025,7 @@ async function makeRequest(urlString, options = {}, nodelink) {
                     }
                 });
                 req.on('response', async (headers) => {
+                    if (!isCurrent() || reqClosed) { req.destroy(); return; }
                     responseHeadersReceived = true;
                     req.setTimeout(0);
                     const statusHeader = headers[':status'];
@@ -2160,6 +2167,7 @@ async function makeRequest(urlString, options = {}, nodelink) {
                         }
                         else {
                             zlib.gzip(payload, (err, data) => {
+                                if (!isCurrent() || reqClosed) return;
                                 if (err) {
                                     req.close(http2.constants.NGHTTP2_INTERNAL_ERROR);
                                     releaseStream();

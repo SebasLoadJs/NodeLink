@@ -2276,54 +2276,54 @@ async function makeRequest(
   }
 
   return new Promise((resolve, reject) => {
-    let session: http2.ClientHttp2Session | undefined
     let responseHeadersReceived = false
     let fallbackStarted = false
-    let currentUrl: URL | undefined
-
-    let pooledEntry: Http2PooledSession | undefined
-    let activeReq: Http2ActiveRequest | undefined
-    let streamReleased = false
-
-    const releaseStream = (): void => {
-      if (streamReleased) return
-      streamReleased = true
-      if (pooledEntry) {
-        if (activeReq) {
-          pooledEntry.activeRequests.delete(activeReq)
-          activeReq = undefined
-        }
-        pooledEntry.activeStreams = Math.max(0, pooledEntry.activeStreams - 1)
-        if (pooledEntry.closed && pooledEntry.activeStreams === 0) {
-          if (session && !session.closed && !session.destroyed) {
-            try {
-              session.close()
-            } catch {}
+    let attemptId = 0
+    const trySendHttp2Request = (retryCount = 0): void => {
+      if (fallbackStarted || responseHeadersReceived) return
+      const id = ++attemptId
+      const isCurrent = () => id === attemptId && !fallbackStarted
+      let session: http2.ClientHttp2Session | undefined
+      let currentUrl: URL | undefined
+      let pooledEntry: Http2PooledSession | undefined
+      let activeReq: Http2ActiveRequest | undefined
+      let streamReleased = false
+      const releaseStream = (): void => {
+        if (streamReleased) return
+        streamReleased = true
+        if (pooledEntry) {
+          if (activeReq) {
+            pooledEntry.activeRequests.delete(activeReq)
+            activeReq = undefined
+          }
+          pooledEntry.activeStreams = Math.max(0, pooledEntry.activeStreams - 1)
+          if (pooledEntry.closed && pooledEntry.activeStreams === 0) {
+            if (session && !session.closed && !session.destroyed) {
+              try {
+                session.close()
+              } catch {}
+            }
           }
         }
       }
-    }
-
-    const handleHttp2Failure = (error: unknown): void => {
-      // After response headers the caller owns this stream. Its source-specific
-      // recovery path, if any, must handle a later body interruption.
-      if (responseHeadersReceived || fallbackStarted) return
-      fallbackStarted = true
-      releaseStream()
-      if (signal?.aborted) {
-        reject(signal.reason)
-        return
+      const handleHttp2Failure = (error: unknown): void => {
+        // After response headers the caller owns this stream. Its source-specific
+        // recovery path, if any, must handle a later body interruption.
+        if (responseHeadersReceived || !isCurrent()) return
+        fallbackStarted = true
+        releaseStream()
+        if (signal?.aborted) {
+          reject(signal.reason)
+          return
+        }
+        if (isProtocolOrAlpnFailure(error)) {
+          try {
+            const url = new URL(urlString)
+            http2FailedHosts.add(url.host)
+          } catch {}
+        }
+        resolve(http1makeRequest(urlString, { ...options, localAddress }))
       }
-      if (isProtocolOrAlpnFailure(error)) {
-        try {
-          const url = new URL(urlString)
-          http2FailedHosts.add(url.host)
-        } catch {}
-      }
-      resolve(http1makeRequest(urlString, { ...options, localAddress }))
-    }
-
-    const trySendHttp2Request = (retryCount = 0): void => {
       try {
         signal?.throwIfAborted()
         currentUrl = new URL(urlString)
@@ -2338,6 +2338,7 @@ async function makeRequest(
 
         activeReq = {
           onSessionError: (error: Error) => {
+            if (!isCurrent() || reqClosed) return
             if (!responseHeadersReceived) {
               handleHttp2Failure(error)
             } else if (req && !req.destroyed) {
@@ -2345,7 +2346,7 @@ async function makeRequest(
             }
           },
           onSessionGoaway: (_errorCode: number, _lastStreamID: number) => {
-            if (!responseHeadersReceived && !reqClosed) {
+            if (isCurrent() && !responseHeadersReceived && !reqClosed) {
               reqClosed = true
               try {
                 req?.close(http2.constants.NGHTTP2_CANCEL)
@@ -2399,6 +2400,7 @@ async function makeRequest(
         }
 
         const handleRequestTimeout = (): void => {
+          if (!isCurrent() || reqClosed) return
           if (!responseHeadersReceived) {
             if (!reqClosed) {
               reqClosed = true
@@ -2431,8 +2433,8 @@ async function makeRequest(
         req.on('close', releaseStream)
         req.on('error', (err) => {
           releaseStream()
-          if (responseHeadersReceived) return
-          if (!reqClosed) reqClosed = true
+          if (responseHeadersReceived || !isCurrent() || reqClosed) return
+          reqClosed = true
           if (signal?.aborted) {
             handleHttp2Failure(err)
             return
@@ -2454,6 +2456,7 @@ async function makeRequest(
         })
 
         req.on('response', async (headers) => {
+          if (!isCurrent() || reqClosed) { req.destroy(); return }
           responseHeadersReceived = true
           req.setTimeout(0)
           const statusHeader = headers[':status']
@@ -2630,6 +2633,7 @@ async function makeRequest(
               req.end(payload)
             } else {
               zlib.gzip(payload, (err, data) => {
+                if (!isCurrent() || reqClosed) return
                 if (err) {
                   req.close(http2.constants.NGHTTP2_INTERNAL_ERROR)
                   releaseStream()
