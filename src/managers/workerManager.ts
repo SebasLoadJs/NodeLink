@@ -400,6 +400,7 @@ export default class WorkerManager {
   workerToGuilds: Map<number, Set<string>>
   private nextStatelessWorkerIndex: number
   pendingRequests: Map<string, PendingCommandRequest>
+  private readonly commandRetries = new Map<ReturnType<typeof setTimeout>, (error: Error) => void>()
   streamRequests: Map<string, StreamRequestEntry>
   private maxWorkers: number
   private minWorkers: number
@@ -491,19 +492,8 @@ export default class WorkerManager {
         this.workers
           .filter((w) => w.isConnected() && w.ready)
           .map((w) => w.id),
-      getBestTargetWorkerId: (excludeWorkerId?: number) => {
-        let best: PlaybackWorker | null = null
-        let minLoad = Number.POSITIVE_INFINITY
-        for (const w of this.workers) {
-          if (w.id === excludeWorkerId || !w.isConnected()) continue
-          const load = this.workerLoad.get(w.id) || 0
-          if (load < minLoad) {
-            minLoad = load
-            best = w
-          }
-        }
-        return best ? best.id : null
-      },
+      getBestTargetWorkerId: (excludeWorkerId?: number) =>
+        this._getFailoverTargetWorkerId(excludeWorkerId),
       isWorkerHealthyForHandback: (workerId: number) => {
         const w = this.workersById.get(workerId)
         return Boolean(w && w.isConnected() && w.ready && !this.isDestroying)
@@ -667,6 +657,37 @@ export default class WorkerManager {
     }
   }
 
+  private _scheduleCommandRetry(
+    callback: () => void,
+    delay: number,
+    reject: (error: Error) => void
+  ): void {
+    if (this.isDestroying) {
+      reject(new Error('Worker manager shutting down'))
+      return
+    }
+    const timer = setTimeout(() => {
+      this.commandRetries.delete(timer)
+      if (this.isDestroying) reject(new Error('Worker manager shutting down'))
+      else callback()
+    }, delay)
+    this.commandRetries.set(timer, reject)
+  }
+
+  private _cancelCommandRequests(): void {
+    const error = new Error('Worker manager shutting down')
+    for (const request of this.pendingRequests.values()) {
+      clearTimeout(request.timeout)
+      request.reject(error)
+    }
+    this.pendingRequests.clear()
+    for (const [timer, reject] of this.commandRetries) {
+      clearTimeout(timer)
+      reject(error)
+    }
+    this.commandRetries.clear()
+  }
+
   private _retryPendingRequestsForWorker(workerId: number): void {
     for (const [requestId, request] of this.pendingRequests.entries()) {
       if (request.workerId === workerId) {
@@ -687,7 +708,7 @@ export default class WorkerManager {
             `Retrying command after worker ${workerId} exit (attempt ${request.retryCount + 1})`
           )
 
-          setTimeout(
+          this._scheduleCommandRetry(
             () => {
               const newWorker = this.getBestWorker()
               if (newWorker) {
@@ -705,7 +726,8 @@ export default class WorkerManager {
                 request.reject(new Error('No workers available for retry'))
               }
             },
-            500 * 2 ** request.retryCount
+            500 * 2 ** request.retryCount,
+            request.reject
           )
         } else {
           request.reject(
@@ -1449,11 +1471,15 @@ export default class WorkerManager {
     this.workerReady.delete(workerId)
     this.workerLoad.delete(workerId)
     this.workerStats.delete(workerId)
+    this.workerHealth.delete(workerId)
+    this.statsUpdateBatch.delete(workerId)
     this.idleWorkers.delete(workerId)
     this.workerStartTime.delete(workerId)
     this.workerUniqueId.delete(workerId)
 
-    const affectedGuilds = Array.from(this.workerToGuilds.get(workerId) || [])
+    const affectedGuilds = Array.from(this.workerToGuilds.get(workerId) || []).filter(
+      (playerKey) => this.guildToWorker.get(playerKey) === workerId
+    )
     this.workerToGuilds.delete(workerId)
 
     for (const playerKey of affectedGuilds) {
@@ -1730,6 +1756,23 @@ export default class WorkerManager {
     return bestWorker
   }
 
+  /** Failover must use ready workers and the same pressure model as placement. */
+  private _getFailoverTargetWorkerId(excludeWorkerId?: number): number | null {
+    if (this.isDestroying) return null
+    let best: PlaybackWorker | null = null
+    let minCost = Number.POSITIVE_INFINITY
+    for (const worker of this.workers) {
+      if (worker.id === excludeWorkerId || !worker.isConnected() || !worker.ready)
+        continue
+      const cost = this._calculateWorkerCost(worker.id)
+      if (cost < minCost) {
+        minCost = cost
+        best = worker
+      }
+    }
+    return best?.id ?? null
+  }
+
   getBestWorker(): PlaybackWorker {
     if (this.workers.length === 0) {
       const worker = this.forkWorker()
@@ -1768,6 +1811,10 @@ export default class WorkerManager {
   }
 
   assignGuildToWorker(playerKey: string, worker: PlaybackWorker): void {
+    const previousWorkerId = this.guildToWorker.get(playerKey)
+    if (previousWorkerId !== undefined && previousWorkerId !== worker.id) {
+      this.workerToGuilds.get(previousWorkerId)?.delete(playerKey)
+    }
     this.idleWorkers.delete(worker.id)
     this.guildToWorker.set(playerKey, worker.id)
 
@@ -1787,7 +1834,7 @@ export default class WorkerManager {
     const workerId = this.guildToWorker.get(playerKey)
     this.guildToWorker.delete(playerKey)
 
-    if (workerId && this.workerToGuilds.has(workerId)) {
+    if (workerId !== undefined && this.workerToGuilds.has(workerId)) {
       this.workerToGuilds.get(workerId)?.delete(playerKey)
     }
   }
@@ -1877,7 +1924,7 @@ export default class WorkerManager {
       this._flushStatsUpdates()
     }
 
-    this.pendingRequests.clear()
+    this._cancelCommandRequests()
     this.workerFailureHistory.clear()
     this.statsUpdateBatch.clear()
     this.workerHealth.clear()
@@ -2041,6 +2088,10 @@ export default class WorkerManager {
     isFast: boolean,
     timeoutOverride?: number
   ): void {
+    if (this.isDestroying) {
+      reject(new Error('Worker manager shutting down'))
+      return
+    }
     const ownsPlayerState = PLAYER_STATE_COMMANDS.has(type)
     const requestId = crypto.randomBytes(16).toString('hex')
     const timeoutMs =
@@ -2077,7 +2128,7 @@ export default class WorkerManager {
           nodelink.statsManager.incrementCommandRetry(type)
         }
 
-        setTimeout(() => {
+        this._scheduleCommandRetry(() => {
           const newWorker = ownsPlayerState
             ? worker
             : this.getBestWorker() || worker
@@ -2091,7 +2142,7 @@ export default class WorkerManager {
             isFast,
             timeoutOverride
           )
-        }, 500)
+        }, 500, reject)
       } else {
         reject(
           new Error(`Worker command timeout after ${retryCount + 1} attempts`)
@@ -2202,7 +2253,7 @@ export default class WorkerManager {
               if (nodelink?.statsManager?.incrementCommandRetry) {
                 nodelink.statsManager.incrementCommandRetry(type)
               }
-              setTimeout(() => {
+              this._scheduleCommandRetry(() => {
                 const newWorker = ownsPlayerState
                   ? worker
                   : this.getBestWorker() || worker
@@ -2216,7 +2267,7 @@ export default class WorkerManager {
                   isFast,
                   timeoutOverride
                 )
-              }, 500)
+              }, 500, reject)
             } else {
               reject(
                 new Error(
@@ -2246,7 +2297,7 @@ export default class WorkerManager {
         if (nodelink?.statsManager?.incrementCommandRetry) {
           nodelink.statsManager.incrementCommandRetry(type)
         }
-        setTimeout(() => {
+        this._scheduleCommandRetry(() => {
           const newWorker = ownsPlayerState ? worker : this.getBestWorker()
           if (newWorker) {
             this._executeCommand(
@@ -2264,7 +2315,7 @@ export default class WorkerManager {
               error instanceof Error ? error : new Error(getErrorMessage(error))
             )
           }
-        }, 500)
+        }, 500, reject)
       } else {
         reject(
           error instanceof Error ? error : new Error(getErrorMessage(error))

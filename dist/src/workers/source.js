@@ -854,13 +854,15 @@ async function handleLiveChat(id, payload, signal) {
     if (!signal.aborted)
         sendStreamEnd(id);
 }
-const openLoadStream = async (id, payload) => {
+const openLoadStream = async (id, payload, signal) => {
+    signal.throwIfAborted();
     const trackInfo = payload.decodedTrackInfo;
     if (!trackInfo) {
         throw new Error('Invalid encoded track');
     }
     const urlResult = payload.resolvedTrackUrl ??
         (await runtime.sources?.getTrackUrl(trackInfo, payload.itag));
+    signal.throwIfAborted();
     if (!urlResult || urlResult.exception) {
         throw new Error(urlResult?.exception?.message || 'Failed to get track URL');
     }
@@ -875,10 +877,15 @@ const openLoadStream = async (id, payload) => {
         !isSabr &&
         sourceName !== 'deezer') {
         const { createSeekeableAudioResource } = await import('../playback/processing/streamProcessor.js');
+        signal.throwIfAborted();
         const resource = await createSeekeableAudioResource(id, urlResult.url, payload.position || 0, undefined, runtime, payload.filters || {}, {
             streamInfo: urlResult,
             loudnessNormalizer: runtime.options.playback?.audio?.loudnessNormalizer ?? false
         }, (payload.volume ?? 100) / 100, null, true);
+        if (signal.aborted) {
+            if (!('exception' in resource)) resource.destroy();
+            signal.throwIfAborted();
+        }
         if ('exception' in resource) {
             throw new Error(resource.exception.message);
         }
@@ -887,9 +894,14 @@ const openLoadStream = async (id, payload) => {
     const additionalData = {
         ...(urlResult.additionalData || {}),
         startTime: payload.position || 0,
-        position: payload.position || 0
+        position: payload.position || 0,
+        signal
     };
     const fetched = (await runtime.sources?.getTrackStream(urlResult.newTrack?.info || trackInfo, urlResult.url, urlResult.protocol, additionalData)) || null;
+    if (signal.aborted) {
+        fetched?.stream?.destroy();
+        signal.throwIfAborted();
+    }
     if (!fetched || fetched.exception || !fetched.stream) {
         throw new Error(fetched?.exception?.message || 'Failed to load stream');
     }
@@ -897,6 +909,7 @@ const openLoadStream = async (id, payload) => {
         return fetched.stream;
     try {
         const { createPCMStream } = await import('../playback/processing/streamProcessor.js');
+        signal.throwIfAborted();
         const pcmStream = createPCMStream(id, fetched.stream, fetched.type || urlResult.format || 'unknown', runtime, (payload.volume ?? 100) / 100, payload.filters || {}, runtime.options.playback?.audio?.loudnessNormalizer ?? false);
         pcmStream.once('close', () => fetched.stream?.destroy());
         return pcmStream;
@@ -914,7 +927,7 @@ const handleLoadStream = async (id, payload, signal) => {
     };
     signal.addEventListener('abort', abort, { once: true });
     try {
-        pcmStream = await openLoadStream(id, payload);
+        pcmStream = await openLoadStream(id, payload, signal);
         if (signal.aborted)
             return;
         if (payload.representation) {
@@ -1049,14 +1062,15 @@ async function executeTask(taskData, signal) {
                     if (task === 'startLoadStreamTransport') {
                         const request = payload;
                         title = request.decodedTrackInfo?.title;
-                        producedStream = await openLoadStream(id, request);
+                        producedStream = await openLoadStream(id, request, signal);
                         producedType = request.passthrough ? 'raw' : 'pcm';
                     }
                     else {
                         title = track.title;
                         const fetched = await runtime.sources?.getTrackStream(track, url, protocol, {
                             ...(additionalData || {}),
-                            __fromSourceWorkerTransport: true
+                            __fromSourceWorkerTransport: true,
+                            signal
                         });
                         if (!fetched ||
                             ('exception' in fetched && fetched.exception) ||
@@ -1068,6 +1082,7 @@ async function executeTask(taskData, signal) {
                             throw new Error(errMsg);
                         }
                         producedStream = fetched.stream;
+                        signal.throwIfAborted();
                         if (track.sourceName === 'http')
                             metadataSource = fetched.stream;
                         producedType = fetched.type || 'audio/mpeg';

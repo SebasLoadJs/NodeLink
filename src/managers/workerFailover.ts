@@ -68,6 +68,8 @@ export class WorkerFailoverCoordinator {
   private readonly records = new Map<string, PlayerHandoffRecord>()
   private readonly failoverTimers = new Set<NodeJS.Timeout>()
   private readonly handbackTimers = new Map<number, NodeJS.Timeout>()
+  private readonly handbackTargets = new Set<number>()
+  private readonly handbackPlayers = new Set<string>()
   private readonly hooks: WorkerFailoverHooks
   private destroyed = false
 
@@ -162,6 +164,7 @@ export class WorkerFailoverCoordinator {
             'restorePlayer',
             { snapshot }
           )
+          if (this.destroyed) return
           if (!res?.restored) {
             throw new Error('restorePlayer returned restored=false')
           }
@@ -173,6 +176,7 @@ export class WorkerFailoverCoordinator {
             state: snapshot
           })
         } catch (err) {
+          if (this.destroyed) return
           logger(
             'warn',
             'Cluster',
@@ -200,7 +204,7 @@ export class WorkerFailoverCoordinator {
   }
 
   public scheduleGradualHandback(targetWorkerId: number): void {
-    if (this.destroyed || this.handbackTimers.has(targetWorkerId)) return
+    if (this.destroyed || this.handbackTargets.has(targetWorkerId)) return
 
     const displaced = Array.from(this.records.values()).filter(
       (record) => record.displaced && record.workerId !== targetWorkerId
@@ -219,6 +223,7 @@ export class WorkerFailoverCoordinator {
       `Scheduling gradual handback of ${displaced.length} displaced player(s) to worker ${targetWorkerId}`
     )
 
+    this.handbackTargets.add(targetWorkerId)
     this._runHandbackBatch(targetWorkerId, displaced, 0)
   }
 
@@ -229,6 +234,7 @@ export class WorkerFailoverCoordinator {
   ): void {
     if (this.destroyed || offset >= queue.length) {
       this.handbackTimers.delete(targetWorkerId)
+      this.handbackTargets.delete(targetWorkerId)
       return
     }
 
@@ -239,6 +245,7 @@ export class WorkerFailoverCoordinator {
         `Pausing gradual handback to worker ${targetWorkerId}: worker busy or unavailable`
       )
       this.handbackTimers.delete(targetWorkerId)
+      this.handbackTargets.delete(targetWorkerId)
       return
     }
 
@@ -246,10 +253,12 @@ export class WorkerFailoverCoordinator {
     void Promise.all(
       batch.map(async (record) => {
         const current = this.records.get(record.playerKey)
-        if (!current || current.workerId === targetWorkerId) return
+        if (!current || !current.displaced || current.workerId === targetWorkerId ||
+          this.handbackPlayers.has(record.playerKey)) return
 
         const donorWorkerId = current.workerId
         const { sessionId, guildId } = current.state
+        this.handbackPlayers.add(record.playerKey)
 
         try {
           const liveRes = await this.hooks.executeOnWorker<{
@@ -257,13 +266,16 @@ export class WorkerFailoverCoordinator {
             snapshot?: PlayerHandoffSnapshot
           }>(donorWorkerId, 'getPlayerHandoffState', { sessionId, guildId })
 
-          if (!liveRes?.found || !liveRes.snapshot) return
+          if (this.destroyed || !liveRes?.found || !liveRes.snapshot) return
+          const latest = this.records.get(record.playerKey)
+          if (!latest?.displaced || latest.workerId !== donorWorkerId ||
+            !this.hooks.isWorkerHealthyForHandback(targetWorkerId)) return
 
           const restoreRes = await this.hooks.executeOnWorker<{
             restored?: boolean
           }>(targetWorkerId, 'restorePlayer', { snapshot: liveRes.snapshot })
 
-          if (!restoreRes?.restored) return
+          if (this.destroyed || !restoreRes?.restored) return
 
           this.hooks.unassignGuild(current.playerKey)
           this.hooks.assignGuild(current.playerKey, targetWorkerId)
@@ -287,11 +299,14 @@ export class WorkerFailoverCoordinator {
               err instanceof Error ? err.message : String(err)
             }`
           )
+        } finally {
+          this.handbackPlayers.delete(record.playerKey)
         }
       })
     ).finally(() => {
       if (this.destroyed || offset + HANDBACK_BATCH_SIZE >= queue.length) {
         this.handbackTimers.delete(targetWorkerId)
+        this.handbackTargets.delete(targetWorkerId)
         return
       }
       const timer = setTimeout(() => {
@@ -313,6 +328,8 @@ export class WorkerFailoverCoordinator {
     this.failoverTimers.clear()
     for (const timer of this.handbackTimers.values()) clearTimeout(timer)
     this.handbackTimers.clear()
+    this.handbackTargets.clear()
+    this.handbackPlayers.clear()
     this.records.clear()
   }
 }

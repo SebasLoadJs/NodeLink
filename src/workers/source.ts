@@ -1165,8 +1165,10 @@ async function handleLiveChat(
 
 const openLoadStream = async (
   id: string,
-  payload: LoadStreamPayload
+  payload: LoadStreamPayload,
+  signal: AbortSignal
 ): Promise<PCMStream> => {
+  signal.throwIfAborted()
   const trackInfo = payload.decodedTrackInfo
   if (!trackInfo) {
     throw new Error('Invalid encoded track')
@@ -1175,6 +1177,7 @@ const openLoadStream = async (
   const urlResult =
     payload.resolvedTrackUrl ??
     (await runtime.sources?.getTrackUrl(trackInfo, payload.itag))
+  signal.throwIfAborted()
   if (!urlResult || urlResult.exception) {
     throw new Error(urlResult?.exception?.message || 'Failed to get track URL')
   }
@@ -1196,6 +1199,7 @@ const openLoadStream = async (
     const { createSeekeableAudioResource } = await import(
       '../playback/processing/streamProcessor.ts'
     )
+    signal.throwIfAborted()
     const resource = await createSeekeableAudioResource(
       id,
       urlResult.url,
@@ -1213,6 +1217,10 @@ const openLoadStream = async (
       true
     )
 
+    if (signal.aborted) {
+      if (!('exception' in resource)) resource.destroy()
+      signal.throwIfAborted()
+    }
     if ('exception' in resource) {
       throw new Error(resource.exception.message)
     }
@@ -1222,7 +1230,8 @@ const openLoadStream = async (
   const additionalData = {
     ...(urlResult.additionalData || {}),
     startTime: payload.position || 0,
-    position: payload.position || 0
+    position: payload.position || 0,
+    signal
   }
 
   const fetched =
@@ -1233,6 +1242,10 @@ const openLoadStream = async (
       additionalData
     )) || null
 
+  if (signal.aborted) {
+    fetched?.stream?.destroy()
+    signal.throwIfAborted()
+  }
   if (!fetched || fetched.exception || !fetched.stream) {
     throw new Error(fetched?.exception?.message || 'Failed to load stream')
   }
@@ -1242,6 +1255,7 @@ const openLoadStream = async (
     const { createPCMStream } = await import(
       '../playback/processing/streamProcessor.ts'
     )
+    signal.throwIfAborted()
     const pcmStream = createPCMStream(
       id,
       fetched.stream,
@@ -1271,7 +1285,7 @@ const handleLoadStream = async (
   }
   signal.addEventListener('abort', abort, { once: true })
   try {
-    pcmStream = await openLoadStream(id, payload)
+    pcmStream = await openLoadStream(id, payload, signal)
     if (signal.aborted) return
     if (payload.representation) {
       const { header, skip, length } = payload.representation
@@ -1489,7 +1503,7 @@ async function executeTask(
           if (task === 'startLoadStreamTransport') {
             const request = payload as LoadStreamPayload
             title = request.decodedTrackInfo?.title
-            producedStream = await openLoadStream(id, request)
+            producedStream = await openLoadStream(id, request, signal)
             producedType = request.passthrough ? 'raw' : 'pcm'
           } else {
             title = track.title
@@ -1499,7 +1513,8 @@ async function executeTask(
               protocol,
               {
                 ...(additionalData || {}),
-                __fromSourceWorkerTransport: true
+                __fromSourceWorkerTransport: true,
+                signal
               }
             )
 
@@ -1517,6 +1532,7 @@ async function executeTask(
             }
 
             producedStream = fetched.stream
+            signal.throwIfAborted()
             if (track.sourceName === 'http') metadataSource = fetched.stream
             producedType = fetched.type || 'audio/mpeg'
             if (outputMode === 'pcm') {

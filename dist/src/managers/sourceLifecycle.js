@@ -115,8 +115,9 @@ export class SourceLifecycle {
                 preparation.consumers++;
             }
         }
-        this.pump();
+        // Capture the promise before setup can synchronously fail and clear it.
         const waiting = slot.pending;
+        this.pump();
         let onAbort;
         try {
             const instance = signal
@@ -250,11 +251,17 @@ export class SourceLifecycle {
     drain(slot) {
         if (slot.draining)
             return slot.draining;
-        const run = (async () => {
-            slot.state = 'draining';
-            this.update(slot.name);
+        slot.state = 'draining';
+        // Defer disposal so the shared draining promise is installed before any
+        // synchronous error can reach its finally block.
+        const run = Promise.resolve().then(async () => {
             try {
-                await slot.instance?.dispose?.();
+                try {
+                    this.update(slot.name);
+                }
+                finally {
+                    await slot.instance?.dispose?.();
+                }
                 slot.instance = undefined;
                 slot.state = 'cold';
                 slot.disposalCount++;
@@ -268,7 +275,7 @@ export class SourceLifecycle {
             finally {
                 slot.draining = undefined;
             }
-        })();
+        });
         slot.draining = run;
         return run;
     }
