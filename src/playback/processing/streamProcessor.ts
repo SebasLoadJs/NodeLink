@@ -103,7 +103,7 @@ const AAC_BUFFER_SIZE: number = parsePositiveIntEnv(
 const AUDIO_CONSTANTS: AudioConstants = Object.freeze({
   pcmFloatFactor: 32767,
   maxDecodesPerTick: 5,
-  decodeIntervalMs: 10
+  // Decoder scheduling is demand-driven.
 })
 
 const MPEGTS_CONFIG: MpegtsConfig = Object.freeze({
@@ -1168,7 +1168,6 @@ class SymphoniaDecoderStream extends Transform {
   private isFinished: boolean
   private _aborted: boolean
   private _isDecoding: boolean
-  private _timeoutId: ReturnType<typeof setTimeout> | null
   private _immediateId: ReturnType<typeof setImmediate> | null
 
   constructor(options: SymphoniaDecoderStreamOptions = {}) {
@@ -1189,7 +1188,6 @@ class SymphoniaDecoderStream extends Transform {
     this.isFinished = false
     this._aborted = false
     this._isDecoding = false
-    this._timeoutId = null
     this._immediateId = null
   }
 
@@ -1203,10 +1201,6 @@ class SymphoniaDecoderStream extends Transform {
   }
 
   _cancelTimers(): void {
-    if (this._timeoutId) {
-      clearTimeout(this._timeoutId)
-      this._timeoutId = null
-    }
     if (this._immediateId) {
       clearImmediate(this._immediateId)
       this._immediateId = null
@@ -1254,16 +1248,8 @@ class SymphoniaDecoderStream extends Transform {
     }
   }
 
-  _scheduleDecode(delayMs = 0): void {
-    if (this._immediateId || this._timeoutId || !this._isDecoderValid()) return
-
-    if (delayMs > 0) {
-      this._timeoutId = setTimeout(() => {
-        this._timeoutId = null
-        this._decodeLoop()
-      }, delayMs)
-      return
-    }
+  _scheduleDecode(): void {
+    if (this._immediateId || !this._isDecoderValid()) return
 
     this._immediateId = setImmediate(() => {
       this._immediateId = null
@@ -1286,10 +1272,8 @@ class SymphoniaDecoderStream extends Transform {
       }
     }
 
-    if (this.readableLength >= this.readableHighWaterMark) {
-      this._scheduleDecode(AUDIO_CONSTANTS.decodeIntervalMs)
-      return
-    }
+    // _read() wakes decoding when the consumer needs more PCM.
+    if (this.readableLength >= this.readableHighWaterMark) return
 
     this._isDecoding = true
 
@@ -1309,13 +1293,11 @@ class SymphoniaDecoderStream extends Transform {
 
         decodeCount++
         if (result.samples.length === 0) continue
-        if (!this.push(result.samples)) {
-          this._scheduleDecode(AUDIO_CONSTANTS.decodeIntervalMs)
-          return
-        }
+        if (!this.push(result.samples)) return
       }
 
-      this._scheduleDecode()
+      if (this.readableLength < this.readableHighWaterMark)
+        this._scheduleDecode()
     } catch (err) {
       this._failDecode(err)
     } finally {
@@ -1372,8 +1354,7 @@ class SymphoniaDecoderStream extends Transform {
 
       if (!this.decoder.initialize(this.codecRegistryHint)) {
         if ((this.decoder.bufferedBytes ?? 0) === 0) {
-          this._cleanup()
-          callback()
+          this._finishDecode()
           return
         }
         throw new Error('Symphonia init failed: not enough input data')
