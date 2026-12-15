@@ -10,14 +10,17 @@ export function autoMixTrackKey(track) {
 /** Only a contiguous, observed silent tail is eligible for shortening playback. */
 export function trailingSilenceStart(points, minimumMs = 800) {
     const last = points.at(-1);
-    if (!last?.isSilence)
+    if (!last?.isSilence || !Number.isFinite(last.timestampMs))
         return null;
     let start = last.timestampMs;
     for (let i = points.length - 2; i >= 0; i--) {
         const point = points[i];
-        if (!point?.isSilence ||
-            start - point.timestampMs > 40 ||
-            start <= point.timestampMs)
+        if (!point || !Number.isFinite(point.timestampMs))
+            return null;
+        const gap = start - point.timestampMs;
+        if (gap < 19 || gap > 21)
+            return null;
+        if (!point.isSilence)
             break;
         start = point.timestampMs;
     }
@@ -34,7 +37,7 @@ export function safeAutoMixEnd(total, profile, explicitEnd) {
         return total;
     const outro = profile?.outroProfile;
     if (!outro ||
-        profile?.analysisVersion !== 4 ||
+        profile?.analysisVersion !== 5 ||
         !Number.isFinite(outro.analysisConfidence) ||
         outro.analysisConfidence < 0.75)
         return total;
@@ -48,6 +51,7 @@ export function safeAutoMixEnd(total, profile, explicitEnd) {
         return total;
     if (typeof outro.sourceEndRms !== 'number' ||
         !Number.isFinite(outro.sourceEndRms) ||
+        outro.sourceEndRms < 0 ||
         outro.sourceEndRms > 0.004)
         return total;
     return end;

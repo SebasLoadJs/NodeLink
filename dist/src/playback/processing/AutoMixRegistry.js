@@ -94,7 +94,7 @@ export class AutoMixRegistry {
      */
     isProfileReusable(cached, windowStartMs, windowDurationMs, priority) {
         const profile = cached.outroProfile;
-        if (cached.analysisVersion !== 4 || !profile || windowDurationMs <= 0)
+        if (cached.analysisVersion !== 5 || !profile || windowDurationMs <= 0)
             return false;
         const requestedEnd = windowStartMs + windowDurationMs;
         const overlapStart = Math.max(profile.analyzedWindowStartMs, windowStartMs);
@@ -562,7 +562,7 @@ export class AutoMixRegistry {
                     const profile = {
                         trackId,
                         timestamp: Date.now(),
-                        analysisVersion: 4,
+                        analysisVersion: 5,
                         confidence: profileConfidence,
                         bpm: musicalProfile.bpm,
                         bpmConfidence: musicalProfile.confidence,
