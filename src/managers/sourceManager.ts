@@ -40,6 +40,7 @@ import type {
 } from '../typings/sources/test.types.ts'
 import { getBestMatch, logger } from '../utils.ts'
 import { normalizePlaylistResult } from '../utils/playlistNormalizer.ts'
+import { withStreamAcquisitionSignal } from '../utils/streamAcquisitionSignal.ts'
 
 /**
  * Context object required by the SourcesManager for operation.
@@ -1120,10 +1121,12 @@ export default class SourcesManager implements SourceManagerLike {
     track: TrackInfo | TrackInfoExtended,
     url: string,
     protocol?: string,
-    additionalData?: Record<string, unknown>
+    additionalData?: Record<string, unknown>,
+    signal?: AbortSignal
   ): Promise<
     TrackStreamResult & { type?: string; exception?: { message: string } }
   > {
+    signal?.throwIfAborted()
     const normalizedAdditionalData = {
       ...(additionalData ?? {})
     } as Record<string, unknown> & { startTime?: number; position?: number }
@@ -1157,6 +1160,7 @@ export default class SourcesManager implements SourceManagerLike {
     ).sourceWorkerManager
 
     if (
+      !signal &&
       normalizedAdditionalData.__fromSourceWorkerTransport !== true &&
       normalizedAdditionalData.__disableStreamTransport !== true &&
       swm?.hasAvailableWorkers
@@ -1310,15 +1314,24 @@ export default class SourcesManager implements SourceManagerLike {
           )
         }
 
-        return (await instance.loadStream(
+        signal?.throwIfAborted()
+        const acquire = () => instance.loadStream!(
           track,
           url,
           protocol,
-          normalizedAdditionalData
-        )) as TrackStreamResult & {
+          signal ? { ...normalizedAdditionalData, signal } : normalizedAdditionalData
+        )
+        const result = (await (signal
+          ? withStreamAcquisitionSignal(signal, acquire)
+          : acquire())) as TrackStreamResult & {
           type?: string
           exception?: { message: string }
         }
+        if (signal?.aborted) {
+          result.stream?.destroy()
+          signal.throwIfAborted()
+        }
+        return result
       },
       true
     )
