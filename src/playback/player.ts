@@ -215,6 +215,7 @@ export class Player {
   private _playbackRevision = 0
   private _isSeeking = false
   private _isStopping = false
+  private _terminalFailureTrack: PlayerTrack | null = null
   private _pausedAtPosition: number | undefined = undefined
   public stuckRecoveryCount = 0
   private _positionAtRecoveryStart = 0
@@ -955,7 +956,8 @@ export class Player {
    */
   private _onError(error: Error): void {
     if (this.destroying) return
-    if (this.track) {
+    if (this.track && this._terminalFailureTrack !== this.track) {
+      const failedTrack = this.track
       let severity: string = 'fault'
       let cause = 'UNKNOWN_ERROR'
       let shouldStop = true
@@ -1071,9 +1073,9 @@ export class Player {
         { message: error.message, severity, cause }
       )
 
-      if (shouldStop) {
-        this._emitTrackEnd(EndReasons.LOAD_FAILED)
-        this.stop()
+      if (shouldStop && this.track === failedTrack) {
+        this._emitTrackEnd(EndReasons.LOAD_FAILED, {}, true)
+        if (this.track === failedTrack) this.stop()
       }
     }
   }
@@ -1082,6 +1084,7 @@ export class Player {
    * Resets track and lyric state after a track ends.
    */
   private _resetTrack(): void {
+    this._terminalFailureTrack = null
     this._preloadGeneration += 1
     this._cancelPlaybackOpening()
     this._isStopping = false
@@ -1297,8 +1300,11 @@ export class Player {
    */
   private _emitTrackEnd(
     reason: EndReason,
-    extra: Record<string, unknown> = {}
+    extra: Record<string, unknown> = {},
+    terminalFailure = false
   ): void {
+    if (this.track && this._terminalFailureTrack === this.track) return
+    if (terminalFailure) this._terminalFailureTrack = this.track
     const trackToEmit = this.holoTrack || this.track
     this.emitEvent(GatewayEvents.TRACK_END, {
       track: trackToEmit,
