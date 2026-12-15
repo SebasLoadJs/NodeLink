@@ -19,6 +19,7 @@ const CLEANUP_INTERVAL = 30000;
  */
 class BufferPool {
     pools;
+    checkedOut = new WeakSet();
     totalBytes;
     cleanupInterval;
     acquireCalls;
@@ -76,11 +77,15 @@ class BufferPool {
             if (buffer) {
                 this.reuseHits++;
                 this.totalBytes -= alignedSize;
+                if (pool.length === 0) this.pools.delete(alignedSize);
+                this.checkedOut.add(buffer);
                 return buffer;
             }
         }
         this.newAllocs++;
-        return Buffer.allocUnsafe(alignedSize);
+        const buffer = Buffer.allocUnsafe(alignedSize);
+        this.checkedOut.add(buffer);
+        return buffer;
     }
     /**
      * Releases a Buffer back into the pool for future reuse.
@@ -90,8 +95,11 @@ class BufferPool {
     release(buffer) {
         this.lastActivityAt = Date.now();
         this.releaseCalls++;
-        if (!Buffer.isBuffer(buffer))
+        // Only accept a live checkout, never a foreign buffer or a second release.
+        if (!Buffer.isBuffer(buffer) || !this.checkedOut.delete(buffer)) {
+            this.rejectedReleases++;
             return;
+        }
         const size = buffer.length;
         // Only pool buffers between 1KB and 10MB
         if (size < 1024 || size > 10 * 1024 * 1024) {
