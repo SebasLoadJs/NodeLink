@@ -984,10 +984,12 @@ export default class WorkerManager {
         this.workerReady.delete(workerId);
         this.workerLoad.delete(workerId);
         this.workerStats.delete(workerId);
+        this.workerHealth.delete(workerId);
+        this.statsUpdateBatch.delete(workerId);
         this.idleWorkers.delete(workerId);
         this.workerStartTime.delete(workerId);
         this.workerUniqueId.delete(workerId);
-        const affectedGuilds = Array.from(this.workerToGuilds.get(workerId) || []);
+        const affectedGuilds = Array.from(this.workerToGuilds.get(workerId) || []).filter((playerKey) => this.guildToWorker.get(playerKey) === workerId);
         this.workerToGuilds.delete(workerId);
         for (const playerKey of affectedGuilds) {
             this.guildToWorker.delete(playerKey);
@@ -1217,6 +1219,10 @@ export default class WorkerManager {
         return worker;
     }
     assignGuildToWorker(playerKey, worker) {
+        const previousWorkerId = this.guildToWorker.get(playerKey);
+        if (previousWorkerId !== undefined && previousWorkerId !== worker.id) {
+            this.workerToGuilds.get(previousWorkerId)?.delete(playerKey);
+        }
         this.idleWorkers.delete(worker.id);
         this.guildToWorker.set(playerKey, worker.id);
         if (!this.workerToGuilds.has(worker.id)) {
@@ -1228,7 +1234,7 @@ export default class WorkerManager {
     unassignGuild(playerKey) {
         const workerId = this.guildToWorker.get(playerKey);
         this.guildToWorker.delete(playerKey);
-        if (workerId && this.workerToGuilds.has(workerId)) {
+        if (workerId !== undefined && this.workerToGuilds.has(workerId)) {
             this.workerToGuilds.get(workerId)?.delete(playerKey);
         }
     }
