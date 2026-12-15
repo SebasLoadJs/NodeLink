@@ -1462,6 +1462,14 @@ export class Player {
     )
 
     const extraData = additionalData as Record<string, unknown>
+    const decodedPcmSeekMs = track.sourceName === 'deezer'
+      ? Math.max(0, Number(extraData.startTime ?? 0))
+      : 0
+    if (decodedPcmSeekMs > 0) {
+      // Restart the encrypted source at its true beginning. Trim after decoding.
+      extraData.startTime = 0
+      extraData.position = 0
+    }
     if (
       resolvedUrlData.format &&
       typeof resolvedUrlData.format === 'string' &&
@@ -1646,7 +1654,9 @@ export class Player {
       !returnPCM && this._getCrossfadeConfig() !== null,
       effectiveProcessingMode,
       effectiveFloat32Output,
-      track.sourceName === 'http' ? resolvedUrlData.url : undefined
+      track.sourceName === 'http' ? resolvedUrlData.url : undefined,
+      undefined,
+      decodedPcmSeekMs
     )
     return { stream: resource }
   }
@@ -2444,7 +2454,8 @@ export class Player {
       typeof this.streamInfo?.format === 'string'
         ? this.streamInfo.format.toLowerCase()
         : ''
-    if (streamFormat.includes('flac')) {
+    const seekSource = this.streamInfo?.newTrack?.info?.sourceName ?? this.track.info.sourceName
+    if (streamFormat.includes('flac') && seekSource !== 'deezer') {
       logger(
         'warn',
         'Player',
@@ -2466,7 +2477,7 @@ export class Player {
     }
 
     if (
-      seekPosition < 0 ||
+      !Number.isFinite(seekPosition) || seekPosition < 0 ||
       (this.track.info.length > 0 && seekPosition > this.track.info.length)
     )
       return false

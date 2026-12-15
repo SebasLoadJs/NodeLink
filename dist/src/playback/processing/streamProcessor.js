@@ -802,7 +802,30 @@ class BaseAudioResource {
         this.stream?.resume();
     }
 }
+/** Sample-exact seek on a decoded stereo s16le stream, before effects. */
+class DecodedPcmSeek {
+    remainingFrames;
+    constructor(positionMs) {
+        this.remainingFrames = Math.round(positionMs * 48);
+        if (!Number.isSafeInteger(this.remainingFrames) || this.remainingFrames < 0)
+            throw new Error('Invalid decoded PCM seek position');
+    }
+    trim(result) {
+        if (this.remainingFrames === 0)
+            return result.samples;
+        if (result.sampleRate !== 48000 || result.channels !== 2 || result.samples.length % 4 !== 0)
+            throw new Error('Unexpected decoded PCM format during seek');
+        const skipped = Math.min(this.remainingFrames, result.samples.length / 4);
+        this.remainingFrames -= skipped;
+        return result.samples.subarray(skipped * 4);
+    }
+    finish() {
+        if (this.remainingFrames > 0)
+            throw new Error('Decoded audio ended before requested seek position');
+    }
+}
 class SymphoniaDecoderStream extends Transform {
+    decodedSeek;
     decoder;
     codecRegistryHint;
     flushCallback;
@@ -813,13 +836,14 @@ class SymphoniaDecoderStream extends Transform {
     _isDecoding;
     _timeoutId;
     _immediateId;
-    constructor(options = {}) {
+    constructor(options = {}, decodedPcmSeekMs = 0) {
         const { codecRegistryHint, ...streamOptions } = options;
         super({
             ...streamOptions,
             highWaterMark: options.highWaterMark ?? AUDIO_CONFIG.highWaterMark,
             objectMode: false
         });
+        this.decodedSeek = new DecodedPcmSeek(decodedPcmSeekMs);
         const { SymphoniaDecoder } = getSymphonia();
         this.decoder = new SymphoniaDecoder();
         this.codecRegistryHint = codecRegistryHint ?? null;
@@ -931,7 +955,9 @@ class SymphoniaDecoderStream extends Transform {
                 decodeCount++;
                 if (result.samples.length === 0)
                     continue;
-                if (!this.push(result.samples)) {
+                const samples = this.decodedSeek.trim(result);
+                if (samples.length === 0) continue;
+                if (!this.push(samples)) {
                     this._scheduleDecode(AUDIO_CONSTANTS.decodeIntervalMs);
                     return;
                 }
@@ -953,6 +979,7 @@ class SymphoniaDecoderStream extends Transform {
         }
     }
     _finishDecode() {
+        try { this.decodedSeek.finish(); } catch (error) { this._failDecode(error); return; }
         const callback = this.flushCallback;
         this.flushCallback = null;
         this.isFinished = true;
@@ -1946,7 +1973,7 @@ class StreamAudioResource extends BaseAudioResource {
     protectedLimiterOutput = null;
     webmSeekTimeMs;
     sourceDurationMs;
-    constructor(guildId, stream, type, nodelink, initialFilters = {}, volume = 1.0, audioMixer = null, returnPCM = false, enableAGC = true, enableCrossfade = false, processingMode, float32PCMOutput = false, directHttpUrl, webmSeekTimeMs, sourceDurationMs) {
+    constructor(guildId, stream, type, nodelink, initialFilters = {}, volume = 1.0, audioMixer = null, returnPCM = false, enableAGC = true, enableCrossfade = false, processingMode, float32PCMOutput = false, directHttpUrl, webmSeekTimeMs, sourceDurationMs, decodedPcmSeekMs = 0) {
         super(guildId);
         this.nodelink = nodelink;
         this.webmSeekTimeMs =
@@ -2012,7 +2039,7 @@ class StreamAudioResource extends BaseAudioResource {
             this._setupEventHandlers(stream);
             return;
         }
-        const pcmStream = this._createDecoderPipeline(stream, type, normalizedType, resamplingQuality, directHttpUrl, this.webmSeekTimeMs, this.sourceDurationMs);
+        const pcmStream = this._createDecoderPipeline(stream, type, normalizedType, resamplingQuality, directHttpUrl, this.webmSeekTimeMs, this.sourceDurationMs, decodedPcmSeekMs);
         if (returnPCM) {
             this._createPCMOutputPipeline(pcmStream, volume, enableAGC, float32PCMOutput && mode === 'protected');
         }
@@ -2026,7 +2053,9 @@ class StreamAudioResource extends BaseAudioResource {
             throw new Error('Invalid stream provided');
         }
     }
-    _createDecoderPipeline(stream, type, normalizedType, resamplingQuality, directHttpUrl, webmSeekTimeMs, webmDurationMs) {
+    _createDecoderPipeline(stream, type, normalizedType, resamplingQuality, directHttpUrl, webmSeekTimeMs, webmDurationMs, decodedPcmSeekMs = 0) {
+        if (decodedPcmSeekMs > 0 && normalizedType !== SupportedFormats.MPEG && normalizedType !== SupportedFormats.FLAC)
+            throw new Error('Decoded seek requires an MP3 or FLAC source');
         if (type === 'pcm')
             return stream;
         switch (normalizedType) {
@@ -2039,7 +2068,7 @@ class StreamAudioResource extends BaseAudioResource {
             case SupportedFormats.OGG_VORBIS:
             case SupportedFormats.WAV:
             case SupportedFormats.ALAC:
-                return this._createSymphoniaPipeline(stream, type);
+                return this._createSymphoniaPipeline(stream, type, decodedPcmSeekMs);
             case SupportedFormats.OPUS:
                 return this._createOpusPipeline(stream, type, webmSeekTimeMs, webmDurationMs);
             default:
@@ -2105,10 +2134,10 @@ class StreamAudioResource extends BaseAudioResource {
         });
         return decoder;
     }
-    _createSymphoniaPipeline(stream, type) {
+    _createSymphoniaPipeline(stream, type, decodedPcmSeekMs = 0) {
         const decoder = new SymphoniaDecoderStream({
             codecRegistryHint: _getSymphoniaCodecHint(type)
-        });
+        }, decodedPcmSeekMs);
         this.pipes?.push(decoder);
         pipeline(stream, decoder, (err) => {
             if (err && !this._destroyed) {
@@ -2455,7 +2484,7 @@ class StreamAudioResource extends BaseAudioResource {
             supportedFormats.map((f) => `  • ${f}`).join('\n'));
     }
 }
-export const createAudioResource = (guildId, stream, type, nodelink, initialFilters = {}, volume = 1.0, audioMixer = null, returnPCM = false, enableAGC = true, enableCrossfade = false, processingMode, float32PCMOutput = false, directHttpUrl, webmSeekTimeMs) => new StreamAudioResource(guildId, stream, type, nodelink, initialFilters, volume, audioMixer, returnPCM, enableAGC, enableCrossfade, processingMode, float32PCMOutput, directHttpUrl, webmSeekTimeMs);
+export const createAudioResource = (guildId, stream, type, nodelink, initialFilters = {}, volume = 1.0, audioMixer = null, returnPCM = false, enableAGC = true, enableCrossfade = false, processingMode, float32PCMOutput = false, directHttpUrl, webmSeekTimeMs, decodedPcmSeekMs = 0) => new StreamAudioResource(guildId, stream, type, nodelink, initialFilters, volume, audioMixer, returnPCM, enableAGC, enableCrossfade, processingMode, float32PCMOutput, directHttpUrl, webmSeekTimeMs, undefined, decodedPcmSeekMs);
 export const createSeekeableAudioResource = async (guildId, url, seekTime, endTime, nodelink, initialFilters, player, volume = 1.0, audioMixer = null, returnPCM = false, enableAGC = true, enableCrossfade = false, processingMode) => {
     try {
         /* INFO: Source format objects describe a rendition, not a MIME type. */

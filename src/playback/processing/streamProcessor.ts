@@ -1159,7 +1159,32 @@ class BaseAudioResource {
   }
 }
 
+/** Sample-exact seek on a decoded stereo s16le stream, before effects. */
+class DecodedPcmSeek {
+  private remainingFrames: number
+
+  constructor(positionMs: number) {
+    this.remainingFrames = Math.round(positionMs * 48)
+    if (!Number.isSafeInteger(this.remainingFrames) || this.remainingFrames < 0)
+      throw new Error('Invalid decoded PCM seek position')
+  }
+
+  trim(result: { samples: Buffer; sampleRate: number; channels: number }): Buffer {
+    if (this.remainingFrames === 0) return result.samples
+    if (result.sampleRate !== 48000 || result.channels !== 2 || result.samples.length % 4 !== 0)
+      throw new Error('Unexpected decoded PCM format during seek')
+    const skipped = Math.min(this.remainingFrames, result.samples.length / 4)
+    this.remainingFrames -= skipped
+    return result.samples.subarray(skipped * 4)
+  }
+
+  finish(): void {
+    if (this.remainingFrames > 0) throw new Error('Decoded audio ended before requested seek position')
+  }
+}
+
 class SymphoniaDecoderStream extends Transform {
+  private readonly decodedSeek: DecodedPcmSeek
   private decoder: SymphoniaDecoderLike | null
   private readonly codecRegistryHint: string | null
   private flushCallback: TransformCallback | null
@@ -1171,7 +1196,7 @@ class SymphoniaDecoderStream extends Transform {
   private _timeoutId: ReturnType<typeof setTimeout> | null
   private _immediateId: ReturnType<typeof setImmediate> | null
 
-  constructor(options: SymphoniaDecoderStreamOptions = {}) {
+  constructor(options: SymphoniaDecoderStreamOptions = {}, decodedPcmSeekMs = 0) {
     const { codecRegistryHint, ...streamOptions } = options
 
     super({
@@ -1180,6 +1205,7 @@ class SymphoniaDecoderStream extends Transform {
       objectMode: false
     })
 
+    this.decodedSeek = new DecodedPcmSeek(decodedPcmSeekMs)
     const { SymphoniaDecoder } = getSymphonia()
     this.decoder = new SymphoniaDecoder() as SymphoniaDecoderLike
     this.codecRegistryHint = codecRegistryHint ?? null
@@ -1309,7 +1335,9 @@ class SymphoniaDecoderStream extends Transform {
 
         decodeCount++
         if (result.samples.length === 0) continue
-        if (!this.push(result.samples)) {
+        const samples = this.decodedSeek.trim(result)
+        if (samples.length === 0) continue
+        if (!this.push(samples)) {
           this._scheduleDecode(AUDIO_CONSTANTS.decodeIntervalMs)
           return
         }
@@ -1333,6 +1361,7 @@ class SymphoniaDecoderStream extends Transform {
   }
 
   _finishDecode(): void {
+    try { this.decodedSeek.finish() } catch (error) { this._failDecode(error); return }
     const callback = this.flushCallback
     this.flushCallback = null
     this.isFinished = true
@@ -2505,7 +2534,8 @@ class StreamAudioResource extends BaseAudioResource {
     float32PCMOutput = false,
     directHttpUrl?: string,
     webmSeekTimeMs?: number | null,
-    sourceDurationMs?: number | null
+    sourceDurationMs?: number | null,
+    decodedPcmSeekMs = 0
   ) {
     super(guildId)
 
@@ -2602,7 +2632,8 @@ class StreamAudioResource extends BaseAudioResource {
       resamplingQuality,
       directHttpUrl,
       this.webmSeekTimeMs,
-      this.sourceDurationMs
+      this.sourceDurationMs,
+      decodedPcmSeekMs
     )
 
     if (returnPCM) {
@@ -2643,8 +2674,11 @@ class StreamAudioResource extends BaseAudioResource {
     resamplingQuality: string,
     directHttpUrl?: string,
     webmSeekTimeMs?: number | null,
-    webmDurationMs?: number | null
+    webmDurationMs?: number | null,
+    decodedPcmSeekMs = 0
   ): Transform {
+    if (decodedPcmSeekMs > 0 && normalizedType !== SupportedFormats.MPEG && normalizedType !== SupportedFormats.FLAC)
+      throw new Error('Decoded seek requires an MP3 or FLAC source')
     if (type === 'pcm') return stream as Transform
 
     switch (normalizedType) {
@@ -2664,7 +2698,7 @@ class StreamAudioResource extends BaseAudioResource {
       case SupportedFormats.OGG_VORBIS:
       case SupportedFormats.WAV:
       case SupportedFormats.ALAC:
-        return this._createSymphoniaPipeline(stream, type)
+        return this._createSymphoniaPipeline(stream, type, decodedPcmSeekMs)
 
       case SupportedFormats.OPUS:
         return this._createOpusPipeline(
@@ -2761,10 +2795,10 @@ class StreamAudioResource extends BaseAudioResource {
     return decoder
   }
 
-  _createSymphoniaPipeline(stream: Readable, type: string): Transform {
+  _createSymphoniaPipeline(stream: Readable, type: string, decodedPcmSeekMs = 0): Transform {
     const decoder = new SymphoniaDecoderStream({
       codecRegistryHint: _getSymphoniaCodecHint(type)
-    })
+    }, decodedPcmSeekMs)
     this.pipes?.push(decoder)
 
     pipeline(stream, decoder, (err: Error | null): void => {
@@ -3242,7 +3276,8 @@ export const createAudioResource = (
   processingMode?: AudioProcessingMode | null,
   float32PCMOutput = false,
   directHttpUrl?: string,
-  webmSeekTimeMs?: number | null
+  webmSeekTimeMs?: number | null,
+  decodedPcmSeekMs = 0
 ): StreamAudioResource =>
   new StreamAudioResource(
     guildId,
@@ -3258,7 +3293,9 @@ export const createAudioResource = (
     processingMode,
     float32PCMOutput,
     directHttpUrl,
-    webmSeekTimeMs
+    webmSeekTimeMs,
+    undefined,
+    decodedPcmSeekMs
   )
 
 export const createSeekeableAudioResource = async (
