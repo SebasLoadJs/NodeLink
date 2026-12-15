@@ -214,6 +214,7 @@ export class AutoMixRegistry {
   public async requestOutroAnalysis(
     options: AnalysisRequestOptions
   ): Promise<TrackPreAnalysisProfile | null> {
+    if (options.signal?.aborted) return null
     const trackId = options.track.info.identifier
     const windowDurationMs = Math.max(1, options.windowDurationMs ?? 25000)
     const trackLength = options.track.info.length || 0
@@ -227,12 +228,11 @@ export class AutoMixRegistry {
     const attachCompletion = (
       promise: Promise<TrackPreAnalysisProfile | null>
     ): Promise<TrackPreAnalysisProfile | null> =>
-      options.onComplete
-        ? promise.then((profile) => {
-            if (profile) options.onComplete?.(profile)
-            return profile
-          })
-        : promise
+      promise.then((profile) => {
+        if (options.signal?.aborted) return null
+        if (profile) options.onComplete?.(profile)
+        return profile
+      })
 
     const cached = TransitionProfileCache.get(trackId)
     if (
@@ -269,8 +269,7 @@ export class AutoMixRegistry {
           reusedForDecision: true
         }
       )
-      options.onComplete?.(cached)
-      return cached
+      return attachCompletion(Promise.resolve(cached))
     }
     const inFlight = this.inFlightJobs.get(deduplicationKey)
     if (inFlight) {
@@ -385,7 +384,7 @@ export class AutoMixRegistry {
     this.queuedJobs.set(deduplicationKey, queuedJob)
     this._enqueueJob(queuedJob)
     this._processQueue()
-    return promise
+    return attachCompletion(promise)
   }
 
   private _enqueueJob(job: QueuedJob): void {
@@ -811,8 +810,6 @@ export class AutoMixRegistry {
       const analyzeMs = analyzeStart > 0 ? performance.now() - analyzeStart : 0
 
       if (finalProfile) {
-        options.onComplete?.(finalProfile)
-
         logger(
           'info',
           'AutoMix',
