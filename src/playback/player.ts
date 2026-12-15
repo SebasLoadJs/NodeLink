@@ -215,6 +215,7 @@ export class Player {
   private _playbackRevision = 0
   private _isSeeking = false
   private _isStopping = false
+  private _voiceReconnectPending = false
   private _pausedAtPosition: number | undefined = undefined
   public stuckRecoveryCount = 0
   private _positionAtRecoveryStart = 0
@@ -678,10 +679,15 @@ export class Player {
         'Player',
         `Voice connection established for guild ${this.guildId} in session ${this.session.id}`
       )
-      this.emitEvent(GatewayEvents.PLAYER_CONNECTED, {
-        guildId: this.guildId,
-        voice: structuredClone(this.voice)
-      })
+      const notifyConnected =
+        previousStatus !== 'connected' || this._voiceReconnectPending
+      this._voiceReconnectPending = false
+      if (notifyConnected) {
+        this.emitEvent(GatewayEvents.PLAYER_CONNECTED, {
+          guildId: this.guildId,
+          voice: structuredClone(this.voice)
+        })
+      }
       /* INFO: The connect callback can already have started the packet timer. */
       if (
         this.track &&
@@ -704,16 +710,17 @@ export class Player {
         )
       }
     } else if (state.status === 'connecting') {
-      if (previousStatus !== 'disconnected' || this.connection?.audioStream) {
+      if (
+        previousStatus === 'connected' ||
+        this._voiceReconnectPending ||
+        this.connection?.audioStream
+      ) {
         logger(
           'info',
           'Player',
           `Voice connection is reconnecting for guild ${this.guildId}`
         )
-        this.emitEvent(GatewayEvents.PLAYER_RECONNECTING, {
-          guildId: this.guildId,
-          voice: structuredClone(this.voice)
-        })
+        this._emitVoiceReconnecting()
       }
     } else if (state.status === 'disconnected') {
       const reason = state.reason
@@ -754,6 +761,15 @@ export class Player {
     }
     this._sendUpdate()
     if (crossedConnectedBoundary) this._stuckTime = 0
+  }
+
+  private _emitVoiceReconnecting(): void {
+    if (this._voiceReconnectPending) return
+    this._voiceReconnectPending = true
+    this.emitEvent(GatewayEvents.PLAYER_RECONNECTING, {
+      guildId: this.guildId,
+      voice: structuredClone(this.voice)
+    })
   }
 
   /**
@@ -943,10 +959,7 @@ export class Player {
         'Player',
         `Voice library reports reconnecting for guild ${this.guildId}`
       )
-      this.emitEvent(GatewayEvents.PLAYER_RECONNECTING, {
-        guildId: this.guildId,
-        voice: structuredClone(this.voice)
-      })
+      this._emitVoiceReconnecting()
     }
   }
 
