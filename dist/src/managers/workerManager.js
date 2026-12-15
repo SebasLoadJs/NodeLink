@@ -147,6 +147,7 @@ export default class WorkerManager {
     workerToGuilds;
     nextStatelessWorkerIndex;
     pendingRequests;
+    commandRetries = new Map();
     streamRequests;
     maxWorkers;
     minWorkers;
@@ -368,6 +369,33 @@ export default class WorkerManager {
             logger('info', 'Cluster', 'Health check stopped');
         }
     }
+    _scheduleCommandRetry(callback, delay, reject) {
+        if (this.isDestroying) {
+            reject(new Error('Worker manager shutting down'));
+            return;
+        }
+        const timer = setTimeout(() => {
+            this.commandRetries.delete(timer);
+            if (this.isDestroying)
+                reject(new Error('Worker manager shutting down'));
+            else
+                callback();
+        }, delay);
+        this.commandRetries.set(timer, reject);
+    }
+    _cancelCommandRequests() {
+        const error = new Error('Worker manager shutting down');
+        for (const request of this.pendingRequests.values()) {
+            clearTimeout(request.timeout);
+            request.reject(error);
+        }
+        this.pendingRequests.clear();
+        for (const [timer, reject] of this.commandRetries) {
+            clearTimeout(timer);
+            reject(error);
+        }
+        this.commandRetries.clear();
+    }
     _retryPendingRequestsForWorker(workerId) {
         for (const [requestId, request] of this.pendingRequests.entries()) {
             if (request.workerId === workerId) {
@@ -379,7 +407,7 @@ export default class WorkerManager {
                 }
                 if (request.retryCount < this.maxRetries) {
                     logger('debug', 'Cluster', `Retrying command after worker ${workerId} exit (attempt ${request.retryCount + 1})`);
-                    setTimeout(() => {
+                    this._scheduleCommandRetry(() => {
                         const newWorker = this.getBestWorker();
                         if (newWorker) {
                             this._executeCommand(newWorker, request.type, request.payload, request.resolve, request.reject, request.retryCount + 1, request.isFast, undefined);
@@ -387,7 +415,7 @@ export default class WorkerManager {
                         else {
                             request.reject(new Error('No workers available for retry'));
                         }
-                    }, 500 * 2 ** request.retryCount);
+                    }, 500 * 2 ** request.retryCount, request.reject);
                 }
                 else {
                     request.reject(new Error(`Worker ${workerId} exited before completing request`));
@@ -1298,7 +1326,7 @@ export default class WorkerManager {
             clearTimeout(this.statsUpdateTimer);
             this._flushStatsUpdates();
         }
-        this.pendingRequests.clear();
+        this._cancelCommandRequests();
         this.workerFailureHistory.clear();
         this.statsUpdateBatch.clear();
         this.workerHealth.clear();
@@ -1411,6 +1439,10 @@ export default class WorkerManager {
         });
     }
     _executeCommand(worker, type, payload, resolve, reject, retryCount, isFast, timeoutOverride) {
+        if (this.isDestroying) {
+            reject(new Error('Worker manager shutting down'));
+            return;
+        }
         const ownsPlayerState = PLAYER_STATE_COMMANDS.has(type);
         const requestId = crypto.randomBytes(16).toString('hex');
         const timeoutMs = typeof timeoutOverride === 'number' &&
@@ -1433,12 +1465,12 @@ export default class WorkerManager {
                 if (nodelink?.statsManager?.incrementCommandRetry) {
                     nodelink.statsManager.incrementCommandRetry(type);
                 }
-                setTimeout(() => {
+                this._scheduleCommandRetry(() => {
                     const newWorker = ownsPlayerState
                         ? worker
                         : this.getBestWorker() || worker;
                     this._executeCommand(newWorker, type, payload, resolve, reject, retryCount + 1, isFast, timeoutOverride);
-                }, 500);
+                }, 500, reject);
             }
             else {
                 reject(new Error(`Worker command timeout after ${retryCount + 1} attempts`));
@@ -1516,12 +1548,12 @@ export default class WorkerManager {
                             if (nodelink?.statsManager?.incrementCommandRetry) {
                                 nodelink.statsManager.incrementCommandRetry(type);
                             }
-                            setTimeout(() => {
+                            this._scheduleCommandRetry(() => {
                                 const newWorker = ownsPlayerState
                                     ? worker
                                     : this.getBestWorker() || worker;
                                 this._executeCommand(newWorker, type, payload, resolve, reject, retryCount + 1, isFast, timeoutOverride);
-                            }, 500);
+                            }, 500, reject);
                         }
                         else {
                             reject(new Error(`Worker did not become ready for command '${type}' after ${this.maxRetries + 1} attempts`));
@@ -1543,7 +1575,7 @@ export default class WorkerManager {
                 if (nodelink?.statsManager?.incrementCommandRetry) {
                     nodelink.statsManager.incrementCommandRetry(type);
                 }
-                setTimeout(() => {
+                this._scheduleCommandRetry(() => {
                     const newWorker = ownsPlayerState ? worker : this.getBestWorker();
                     if (newWorker) {
                         this._executeCommand(newWorker, type, payload, resolve, reject, retryCount + 1, isFast, timeoutOverride);
@@ -1551,7 +1583,7 @@ export default class WorkerManager {
                     else {
                         reject(error instanceof Error ? error : new Error(getErrorMessage(error)));
                     }
-                }, 500);
+                }, 500, reject);
             }
             else {
                 reject(error instanceof Error ? error : new Error(getErrorMessage(error)));
