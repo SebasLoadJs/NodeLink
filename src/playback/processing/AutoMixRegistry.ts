@@ -40,6 +40,7 @@ import { logger } from '../../utils.ts'
 import { AutoMixCacheManager } from './AutoMixCacheManager.ts'
 import { IncrementalAnalysisEngine } from './IncrementalAnalysisEngine.ts'
 import {
+  confirmSilentOutro,
   MusicalAnalyzer,
   type TrackPreAnalysisProfile,
   TransitionProfileCache
@@ -704,6 +705,10 @@ export class AutoMixRegistry {
                 finalBeatMs: Math.round(finalBeatMs),
                 averageEnergy: avgEnergy,
                 sourceEndRms: featureMap.sourceEndRms,
+                confirmedSilentOutro:
+                  !abortController.signal.aborted && streamEnd !== 'error'
+                    ? confirmSilentOutro(track, points, actualWindowEndMs)
+                    : undefined,
                 energyProfile: energyProfileType
               },
               introProfile: null,
