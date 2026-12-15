@@ -1246,6 +1246,7 @@ async function handler(
         const upstreamResponse = await makeRequest(urlResult.url, {
           method: isHead ? 'HEAD' : 'GET',
           streamOnly: !isHead,
+          signal: requestLifetime.signal,
           headers: upstreamHeaders,
           proxy: additionalData.proxy as HttpProxyConfig | undefined
         })
@@ -1357,7 +1358,7 @@ async function handler(
       // Source-managed passthrough (Deezer decrypted FLAC/MP3, HLS VOD with
       // position seek, SABR, local files, etc.) without PCM decoding.
       const fallbackContentLength =
-        seekPositionMs === 0 && !isLiveStream
+        seekPositionMs === 0 && !isLiveStream && !isDeezer
           ? (parseOptionalPositiveInt(
               additionalData.contentLength ?? additionalData.FILESIZE
             )?.toString() ?? undefined)
@@ -1462,7 +1463,8 @@ async function handler(
         urlResult.protocol,
         {
           ...additionalData,
-          startTime: seekPositionMs
+          startTime: seekPositionMs,
+          signal: requestLifetime.signal
         }
       )
 
@@ -1975,7 +1977,8 @@ async function handler(
 
       const additionalData = {
         ...(urlResult.additionalData ?? {}),
-        startTime: streamStartPositionMs
+        startTime: streamStartPositionMs,
+        signal: requestLifetime.signal
       }
 
       const fetched = await runtime.sources.getTrackStream(

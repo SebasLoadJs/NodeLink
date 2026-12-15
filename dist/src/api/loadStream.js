@@ -549,6 +549,7 @@ async function handler(nodelink, req, res, _sendResponse, parsedUrl) {
                 const upstreamResponse = await makeRequest(urlResult.url, {
                     method: isHead ? 'HEAD' : 'GET',
                     streamOnly: !isHead,
+                    signal: requestLifetime.signal,
                     headers: upstreamHeaders,
                     proxy: additionalData.proxy
                 });
@@ -622,7 +623,7 @@ async function handler(nodelink, req, res, _sendResponse, parsedUrl) {
             }
             // Source-managed passthrough (Deezer decrypted FLAC/MP3, HLS VOD with
             // position seek, SABR, local files, etc.) without PCM decoding.
-            const fallbackContentLength = seekPositionMs === 0 && !isLiveStream
+            const fallbackContentLength = seekPositionMs === 0 && !isLiveStream && !isDeezer
                 ? (parseOptionalPositiveInt(additionalData.contentLength ?? additionalData.FILESIZE)?.toString() ?? undefined)
                 : undefined;
             const baseContentType = resolvePassthroughContentType(formatStr, resolvedMimeType, undefined);
@@ -686,7 +687,8 @@ async function handler(nodelink, req, res, _sendResponse, parsedUrl) {
             }
             const fetched = await runtime.sources.getTrackStream(urlResult.newTrack?.info ?? decodedTrack.info, urlResult.url, urlResult.protocol, {
                 ...additionalData,
-                startTime: seekPositionMs
+                startTime: seekPositionMs,
+                signal: requestLifetime.signal
             });
             fetchedStream = acceptFetchedStream(fetched);
             if (!fetchedStream)
@@ -1041,7 +1043,8 @@ async function handler(nodelink, req, res, _sendResponse, parsedUrl) {
             }
             const additionalData = {
                 ...(urlResult.additionalData ?? {}),
-                startTime: streamStartPositionMs
+                startTime: streamStartPositionMs,
+                signal: requestLifetime.signal
             };
             const fetched = await runtime.sources.getTrackStream(urlResult.newTrack?.info ?? decodedTrack.info, urlResult.url, urlResult.protocol, additionalData);
             fetchedStream = acceptFetchedStream(fetched);
