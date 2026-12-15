@@ -5147,6 +5147,13 @@ export class Player {
             this._fetchResource(info, uData, wStart, returnPcm, false, true)
         })
         .then((profile) => {
+          if (
+            this.destroying ||
+            this.track !== currentTrack ||
+            this._crossfadeToken !== token ||
+            this.nextTrack !== payload
+          )
+            return
           outgoingTailRms = profile?.outroProfile?.sourceEndRms
           if (profile?.outroProfile?.naturalOutroPointMs && this.nextResource) {
             this._scheduleCrossfade()
