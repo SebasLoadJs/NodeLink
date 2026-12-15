@@ -103,7 +103,7 @@ const AAC_BUFFER_SIZE: number = parsePositiveIntEnv(
 const AUDIO_CONSTANTS: AudioConstants = Object.freeze({
   pcmFloatFactor: 32767,
   maxDecodesPerTick: 5,
-  decodeIntervalMs: 10
+  // Decoder scheduling is demand-driven.
 })
 
 const MPEGTS_CONFIG: MpegtsConfig = Object.freeze({
@@ -876,11 +876,11 @@ class BaseAudioResource {
     }
 
     if (firstPipe?.stopHls) {
-      firstPipe.stopHls()
+      try { firstPipe.stopHls() } catch {}
     }
 
     if (firstPipe?.responseStream?.destroyed === false) {
-      firstPipe.responseStream.destroy()
+      try { firstPipe.responseStream.destroy() } catch {}
     }
 
     if (firstPipe?._sourceStream && !firstPipe._sourceStream.destroyed) {
@@ -900,12 +900,13 @@ class BaseAudioResource {
         cleanup?: () => void
         destroy?: () => void
       }
-      pipe.resume?.()
-      pipe.abort?.()
-      pipe.unpipe?.()
-      pipe.cleanup?.()
+      // A failing teardown hook must not strand this or earlier stages.
+      try { pipe.resume?.() } catch {}
+      try { pipe.abort?.() } catch {}
+      try { pipe.unpipe?.() } catch {}
+      try { pipe.cleanup?.() } catch {}
       // Keep pipeline listeners for pending error and close events.
-      pipe.destroy?.()
+      try { pipe.destroy?.() } catch {}
     }
 
     this.pipes.length = 0
@@ -1168,7 +1169,6 @@ class SymphoniaDecoderStream extends Transform {
   private isFinished: boolean
   private _aborted: boolean
   private _isDecoding: boolean
-  private _timeoutId: ReturnType<typeof setTimeout> | null
   private _immediateId: ReturnType<typeof setImmediate> | null
 
   constructor(options: SymphoniaDecoderStreamOptions = {}) {
@@ -1189,7 +1189,6 @@ class SymphoniaDecoderStream extends Transform {
     this.isFinished = false
     this._aborted = false
     this._isDecoding = false
-    this._timeoutId = null
     this._immediateId = null
   }
 
@@ -1203,10 +1202,6 @@ class SymphoniaDecoderStream extends Transform {
   }
 
   _cancelTimers(): void {
-    if (this._timeoutId) {
-      clearTimeout(this._timeoutId)
-      this._timeoutId = null
-    }
     if (this._immediateId) {
       clearImmediate(this._immediateId)
       this._immediateId = null
@@ -1254,16 +1249,8 @@ class SymphoniaDecoderStream extends Transform {
     }
   }
 
-  _scheduleDecode(delayMs = 0): void {
-    if (this._immediateId || this._timeoutId || !this._isDecoderValid()) return
-
-    if (delayMs > 0) {
-      this._timeoutId = setTimeout(() => {
-        this._timeoutId = null
-        this._decodeLoop()
-      }, delayMs)
-      return
-    }
+  _scheduleDecode(): void {
+    if (this._immediateId || !this._isDecoderValid()) return
 
     this._immediateId = setImmediate(() => {
       this._immediateId = null
@@ -1286,10 +1273,8 @@ class SymphoniaDecoderStream extends Transform {
       }
     }
 
-    if (this.readableLength >= this.readableHighWaterMark) {
-      this._scheduleDecode(AUDIO_CONSTANTS.decodeIntervalMs)
-      return
-    }
+    // _read() wakes decoding when the consumer needs more PCM.
+    if (this.readableLength >= this.readableHighWaterMark) return
 
     this._isDecoding = true
 
@@ -1309,13 +1294,11 @@ class SymphoniaDecoderStream extends Transform {
 
         decodeCount++
         if (result.samples.length === 0) continue
-        if (!this.push(result.samples)) {
-          this._scheduleDecode(AUDIO_CONSTANTS.decodeIntervalMs)
-          return
-        }
+        if (!this.push(result.samples)) return
       }
 
-      this._scheduleDecode()
+      if (this.readableLength < this.readableHighWaterMark)
+        this._scheduleDecode()
     } catch (err) {
       this._failDecode(err)
     } finally {
@@ -1372,8 +1355,7 @@ class SymphoniaDecoderStream extends Transform {
 
       if (!this.decoder.initialize(this.codecRegistryHint)) {
         if ((this.decoder.bufferedBytes ?? 0) === 0) {
-          this._cleanup()
-          callback()
+          this._finishDecode()
           return
         }
         throw new Error('Symphonia init failed: not enough input data')
@@ -1613,6 +1595,7 @@ class AACDecoderStream extends Transform {
   private isConfigured: boolean
   private pendingChunk: PendingChunk | null = null
   private readonly ringBuffer: RingBufferLike | null
+  private cleaned = false
   private resamplingQuality: string
 
   constructor(options: AACDecoderStreamOptions, audioSpecificConfig?: Buffer) {
@@ -1664,7 +1647,9 @@ class AACDecoderStream extends Transform {
   }
 
   private cleanup(): void {
-    this.ringBuffer?.dispose()
+    if (this.cleaned) return
+    this.cleaned = true
+    try { this.ringBuffer?.dispose() } catch {}
     const decoder = this.decoder
     this.decoder = null
     if (decoder && this.isDecoderReady) {
@@ -1679,9 +1664,10 @@ class AACDecoderStream extends Transform {
     }
     const pending = this.pendingChunk
     this.pendingChunk = null
-    pending?.callback()
-    this.pcmConverter?.native.close()
+    const converter = this.pcmConverter
     this.pcmConverter = null
+    try { converter?.native.close() } catch {}
+    pending?.callback()
   }
 
   override _destroy(
