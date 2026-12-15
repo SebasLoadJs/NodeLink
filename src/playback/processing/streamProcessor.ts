@@ -876,11 +876,11 @@ class BaseAudioResource {
     }
 
     if (firstPipe?.stopHls) {
-      firstPipe.stopHls()
+      try { firstPipe.stopHls() } catch {}
     }
 
     if (firstPipe?.responseStream?.destroyed === false) {
-      firstPipe.responseStream.destroy()
+      try { firstPipe.responseStream.destroy() } catch {}
     }
 
     if (firstPipe?._sourceStream && !firstPipe._sourceStream.destroyed) {
@@ -900,12 +900,13 @@ class BaseAudioResource {
         cleanup?: () => void
         destroy?: () => void
       }
-      pipe.resume?.()
-      pipe.abort?.()
-      pipe.unpipe?.()
-      pipe.cleanup?.()
+      // A failing teardown hook must not strand this or earlier stages.
+      try { pipe.resume?.() } catch {}
+      try { pipe.abort?.() } catch {}
+      try { pipe.unpipe?.() } catch {}
+      try { pipe.cleanup?.() } catch {}
       // Keep pipeline listeners for pending error and close events.
-      pipe.destroy?.()
+      try { pipe.destroy?.() } catch {}
     }
 
     this.pipes.length = 0
@@ -1613,6 +1614,7 @@ class AACDecoderStream extends Transform {
   private isConfigured: boolean
   private pendingChunk: PendingChunk | null = null
   private readonly ringBuffer: RingBufferLike | null
+  private cleaned = false
   private resamplingQuality: string
 
   constructor(options: AACDecoderStreamOptions, audioSpecificConfig?: Buffer) {
@@ -1664,7 +1666,9 @@ class AACDecoderStream extends Transform {
   }
 
   private cleanup(): void {
-    this.ringBuffer?.dispose()
+    if (this.cleaned) return
+    this.cleaned = true
+    try { this.ringBuffer?.dispose() } catch {}
     const decoder = this.decoder
     this.decoder = null
     if (decoder && this.isDecoderReady) {
@@ -1679,9 +1683,10 @@ class AACDecoderStream extends Transform {
     }
     const pending = this.pendingChunk
     this.pendingChunk = null
-    pending?.callback()
-    this.pcmConverter?.native.close()
+    const converter = this.pcmConverter
     this.pcmConverter = null
+    try { converter?.native.close() } catch {}
+    pending?.callback()
   }
 
   override _destroy(

@@ -614,10 +614,10 @@ class BaseAudioResource {
             catch { }
         }
         if (firstPipe?.stopHls) {
-            firstPipe.stopHls();
+            try { firstPipe.stopHls(); } catch { }
         }
         if (firstPipe?.responseStream?.destroyed === false) {
-            firstPipe.responseStream.destroy();
+            try { firstPipe.responseStream.destroy(); } catch { }
         }
         if (firstPipe?._sourceStream && !firstPipe._sourceStream.destroyed) {
             try {
@@ -631,12 +631,13 @@ class BaseAudioResource {
         }
         for (let i = this.pipes.length - 1; i >= 0; i--) {
             const pipe = this.pipes[i];
-            pipe.resume?.();
-            pipe.abort?.();
-            pipe.unpipe?.();
-            pipe.cleanup?.();
+            // A failing teardown hook must not strand this or earlier stages.
+            try { pipe.resume?.(); } catch { }
+            try { pipe.abort?.(); } catch { }
+            try { pipe.unpipe?.(); } catch { }
+            try { pipe.cleanup?.(); } catch { }
             // Keep pipeline listeners for pending error and close events.
-            pipe.destroy?.();
+            try { pipe.destroy?.(); } catch { }
         }
         this.pipes.length = 0;
         this.stream = null;
@@ -1184,6 +1185,7 @@ class AACDecoderStream extends Transform {
     isConfigured;
     pendingChunk = null;
     ringBuffer;
+    cleaned = false;
     resamplingQuality;
     constructor(options, audioSpecificConfig) {
         super({
@@ -1236,7 +1238,9 @@ class AACDecoderStream extends Transform {
         catch { }
     }
     cleanup() {
-        this.ringBuffer?.dispose();
+        if (this.cleaned) return;
+        this.cleaned = true;
+        try { this.ringBuffer?.dispose(); } catch { }
         const decoder = this.decoder;
         this.decoder = null;
         if (decoder && this.isDecoderReady) {
@@ -1249,9 +1253,10 @@ class AACDecoderStream extends Transform {
         }
         const pending = this.pendingChunk;
         this.pendingChunk = null;
-        pending?.callback();
-        this.pcmConverter?.native.close();
+        const converter = this.pcmConverter;
         this.pcmConverter = null;
+        try { converter?.native.close(); } catch { }
+        pending?.callback();
     }
     _destroy(err, cb) {
         this.cleanup();
