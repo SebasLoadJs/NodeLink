@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { http1makeRequest, logger } from '../utils.js';
+import { isSpotifyAuthRejection, SpotifyAuthError } from './spotifyAuthStatus.js';
 /**
  * Built-in encoded TOTP secrets used as primary/fallback bootstrap.
  * @internal
@@ -197,7 +198,7 @@ async function performTokenRequest(secret, version, spDc, productType, signal) {
     });
     signal?.throwIfAborted();
     if (res.statusCode !== 200 || !res.body) {
-        throw new Error(`Spotify Auth Error: ${res.statusCode}`);
+        throw new SpotifyAuthError(res.statusCode);
     }
     return typeof res.body === 'string'
         ? JSON.parse(res.body)
@@ -220,8 +221,10 @@ export async function getLocalToken(spDc, productType = 'mobile-web-player', sig
         const nativeVersion = String(primarySecret.version);
         return await performTokenRequest(nativeSecret, nativeVersion, spDc, productType, signal);
     }
-    catch {
+    catch (error) {
         signal?.throwIfAborted();
+        if (isSpotifyAuthRejection(error))
+            throw error;
         await ensureTotpSecrets(signal);
         if (!currentTotpSecret) {
             throw new Error('No TOTP secret available');
