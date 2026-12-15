@@ -55,7 +55,10 @@ import {
 import type { AudioProcessingMode } from './processing/audioContract.ts'
 import { resolveAudioProcessingMode } from './processing/audioContract.ts'
 import { DuckingController } from './processing/DuckingController.ts'
-import { TransitionProfileCache } from './processing/MusicalAnalyzer.ts'
+import {
+  safeAutoMixEnd,
+  TransitionProfileCache
+} from './processing/MusicalAnalyzer.ts'
 
 export type GatewayEventName =
   (typeof GatewayEvents)[keyof typeof GatewayEvents]
@@ -5046,14 +5049,7 @@ export class Player {
     if (!Number.isFinite(total) || total <= 0) return false
 
     const cachedProfile = TransitionProfileCache.get(this.track.info.identifier)
-    if (
-      cachedProfile?.outroProfile?.naturalOutroPointMs &&
-      cachedProfile.outroProfile.naturalOutroPointMs > 0 &&
-      cachedProfile.outroProfile.naturalOutroPointMs < total &&
-      !(this.track.endTime && this.track.endTime > 0)
-    ) {
-      total = cachedProfile.outroProfile.naturalOutroPointMs
-    }
+    total = safeAutoMixEnd(total, this.track, cachedProfile)
 
     const currentPosition = _startPosition ?? this._realPosition()
     const remainingMs = Math.max(0, total - currentPosition)
@@ -5255,14 +5251,7 @@ export class Player {
     if (!Number.isFinite(total) || total <= 0) return false
 
     const cachedProfile = TransitionProfileCache.get(this.track.info.identifier)
-    if (
-      cachedProfile?.outroProfile?.naturalOutroPointMs &&
-      cachedProfile.outroProfile.naturalOutroPointMs > 0 &&
-      cachedProfile.outroProfile.naturalOutroPointMs < total &&
-      !(this.track.endTime && this.track.endTime > 0)
-    ) {
-      total = cachedProfile.outroProfile.naturalOutroPointMs
-    }
+    total = safeAutoMixEnd(total, this.track, cachedProfile)
 
     const position = startPosition ?? this._realPosition()
     const duration = Math.min(config.duration, Math.max(1, total - position))
