@@ -4637,7 +4637,8 @@ export class Player {
     }
 
     if (action === 'trackEndSchedule') {
-      if (!this.track?.info) return false
+      if (!this.track?.info || this.isPaused) return false
+      const scheduledTrack = this.track
       const endTime = this.track.endTime
       const hasEndTime = endTime !== undefined && endTime > 0
       const total = hasEndTime ? endTime : this.track.info.length || 0
@@ -4671,6 +4672,8 @@ export class Player {
       }
 
       timers.trackEnd = setTimeout(() => {
+        timers.trackEnd = null
+        if (this.isPaused || this.track !== scheduledTrack) return
         const stream = this.connection?.audioStream as AudioResource | undefined
         if (stream) {
           if (hasFade && teSection) {
@@ -4695,10 +4698,11 @@ export class Player {
 
           if (fadeType !== 'volume' && hasFade) {
             const safetyTimeout = fadeDuration * 2 + 1500
-            const trackId = this.track?.info.identifier
-            setTimeout(() => {
+            timers.trackEnd = setTimeout(() => {
+              timers.trackEnd = null
               if (
-                this.track?.info.identifier === trackId &&
+                this.track === scheduledTrack &&
+                !this.isPaused &&
                 !this.isUpdatingTrack &&
                 !this._isStopping
               ) {
@@ -4709,7 +4713,8 @@ export class Player {
                 )
                 this.connection?.stop(EndReasons.FINISHED)
               }
-            }, safetyTimeout).unref?.()
+            }, safetyTimeout)
+            timers.trackEnd.unref?.()
           } else if (fadeDuration === 0) {
             if (this.track && !this.isUpdatingTrack && !this._isStopping) {
               logger(
@@ -4720,10 +4725,11 @@ export class Player {
               this.connection?.stop(EndReasons.FINISHED)
             }
           } else {
-            const trackId = this.track?.info.identifier
-            setTimeout(() => {
+            timers.trackEnd = setTimeout(() => {
+              timers.trackEnd = null
               if (
-                this.track?.info.identifier === trackId &&
+                this.track === scheduledTrack &&
+                !this.isPaused &&
                 !this.isUpdatingTrack &&
                 !this._isStopping
               ) {
@@ -4734,12 +4740,9 @@ export class Player {
                 )
                 this.connection?.stop(EndReasons.FINISHED)
               }
-            }, fadeDuration + 100).unref?.()
+            }, fadeDuration + 100)
+            timers.trackEnd.unref?.()
           }
-        }
-        if (timers.trackEnd) {
-          clearTimeout(timers.trackEnd)
-          timers.trackEnd = null
         }
       }, delay)
       timers.trackEnd.unref?.()
