@@ -2454,7 +2454,9 @@ export class Player {
       typeof this.streamInfo?.format === 'string'
         ? this.streamInfo.format.toLowerCase()
         : ''
-    const seekSource = this.streamInfo?.newTrack?.info?.sourceName ?? this.track.info.sourceName
+    const seekSource =
+      (this.streamInfo?.newTrack as { info?: { sourceName?: string } } | undefined)
+        ?.info?.sourceName ?? this.track.info.sourceName
     if (streamFormat.includes('flac') && seekSource !== 'deezer') {
       logger(
         'warn',

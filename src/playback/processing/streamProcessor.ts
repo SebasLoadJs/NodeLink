@@ -1401,8 +1401,7 @@ class SymphoniaDecoderStream extends Transform {
 
       if (!this.decoder.initialize(this.codecRegistryHint)) {
         if ((this.decoder.bufferedBytes ?? 0) === 0) {
-          this._cleanup()
-          callback()
+          this._finishDecode()
           return
         }
         throw new Error('Symphonia init failed: not enough input data')
