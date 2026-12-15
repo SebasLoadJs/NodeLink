@@ -27,7 +27,7 @@ import { framesToMediaMs, mediaMsToFrames } from '../../typings/playback/progres
 import { logger } from '../../utils.js';
 import { AutoMixCacheManager } from './AutoMixCacheManager.js';
 import { IncrementalAnalysisEngine } from './IncrementalAnalysisEngine.js';
-import { MusicalAnalyzer, TransitionProfileCache } from './MusicalAnalyzer.js';
+import { confirmSilentOutro, MusicalAnalyzer, TransitionProfileCache } from './MusicalAnalyzer.js';
 const PRIORITY_ORDER = {
     IMMINENT_TRANSITION: 1,
     CURRENT_OUTRO: 2,
@@ -492,6 +492,9 @@ export class AutoMixRegistry {
                             finalBeatMs: Math.round(finalBeatMs),
                             averageEnergy: avgEnergy,
                             sourceEndRms: featureMap.sourceEndRms,
+                            confirmedSilentOutro: !abortController.signal.aborted && streamEnd !== 'error'
+                                ? confirmSilentOutro(track, points, actualWindowEndMs)
+                                : undefined,
                             energyProfile: energyProfileType
                         },
                         introProfile: null,
