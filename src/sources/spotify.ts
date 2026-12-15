@@ -858,7 +858,7 @@ export default class SpotifySource implements SourceInstance {
     const albumName = str(album.name)
     const artwork = images(record(album.coverArt).sources ?? album.images)
     const releaseDate = str(album.release_date ?? record(album.date).isoString)
-    const normalizedIsrc = isrc?.trim().replace(/-/g, '').toUpperCase()
+    const normalizedIsrc = str(isrc)?.replace(/-/g, '').toUpperCase()
     return {
       provider: 'spotify',
       artists,
