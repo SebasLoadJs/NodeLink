@@ -291,6 +291,7 @@ export default class ConfigValidationManager {
             optional: true,
             props: {
               visualization: { type: 'boolean', optional: true },
+              musicAnalysis: { type: 'boolean', optional: true },
               processingMode: {
                 type: 'string',
                 enum: ['legacy', 'protected'],

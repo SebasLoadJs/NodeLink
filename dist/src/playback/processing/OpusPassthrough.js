@@ -47,7 +47,7 @@ export function canPassthroughWebmOpus(ctx) {
     if (ctx.volume !== 1.0 || hasActiveFilterState(ctx.initialFilters))
         return false;
     const audio = ctx.nodelink.options.playback.audio;
-    if (audio?.visualization === true || audio?.automix?.enabled)
+    if (audio?.visualization === true || audio?.musicAnalysis === true || audio?.automix?.enabled)
         return false;
     if (ctx.nodelink.extensions?.audioInterceptors?.length)
         return false;

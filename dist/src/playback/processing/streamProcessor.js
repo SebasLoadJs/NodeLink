@@ -16,6 +16,7 @@ import { VolumeTransformer } from './VolumeTransformer.js';
 import { CrossfadeController } from './CrossfadeController.js';
 import { SilenceDetector } from './SilenceDetector.js';
 import { AudioVisualization } from './AudioVisualization.js';
+import { MusicAnalysis } from './MusicAnalysis.js';
 import { assertAudioCapabilities, resolveAudioProcessingMode } from './audioContract.js';
 import { ProtectedLimiterOutput, ProtectedPcmInput } from './ProtectedAudioTransforms.js';
 import { createAudioRangeReader } from './mp4Ranges.js';
@@ -571,6 +572,7 @@ class BaseAudioResource {
         voiceStream.getEffectiveRate ??= () => this.getEffectiveRate();
         voiceStream.getRMS ??= () => this.getRMS();
         voiceStream.getAudioVisualization ??= () => this.getAudioVisualization();
+        voiceStream.getMusicAnalysis ??= () => this.getMusicAnalysis();
         voiceStream.isSilent ??= () => this.isSilent();
         voiceStream.setFadeVolume ??= (volume) => this.setFadeVolume(volume);
         voiceStream.fadeTo ??= (volume, durationMs, curve) => this.fadeTo(volume, durationMs, curve);
@@ -647,6 +649,10 @@ class BaseAudioResource {
     }
     getEffectiveRate() {
         return 1.0;
+    }
+    getMusicAnalysis() {
+        const observer = this.pipes?.find((pipe) => pipe instanceof MusicAnalysis);
+        return observer instanceof MusicAnalysis ? observer.snapshot() : null;
     }
     getAudioVisualization() {
         const observer = this.pipes?.find((pipe) => pipe instanceof AudioVisualization);
@@ -2260,6 +2266,14 @@ class StreamAudioResource extends BaseAudioResource {
             this.pipes?.push(protectedOutput);
         if (nodelink.options.playback.audio?.visualization === true) {
             const observer = new AudioVisualization();
+            streams.push(observer);
+            this.pipes?.push(observer);
+        }
+        if (nodelink.options.playback.audio?.musicAnalysis === true) {
+            const observer = new MusicAnalysis();
+            observer.once('analysisFailure', (error) => {
+                logger('warn', 'MusicAnalysis', 'Output analysis disabled for this resource', error);
+            });
             streams.push(observer);
             this.pipes?.push(observer);
         }
