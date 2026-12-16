@@ -39,8 +39,6 @@ export interface AudioConstants {
   pcmFloatFactor: number
   /** Maximum number of frames decoded in a single tick. */
   maxDecodesPerTick: number
-  /** Interval in milliseconds between decode ticks. */
-  decodeIntervalMs: number
 }
 
 /**
