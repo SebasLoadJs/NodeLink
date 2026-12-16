@@ -147,6 +147,7 @@ export default class WorkerManager {
     workerToGuilds;
     nextStatelessWorkerIndex;
     pendingRequests;
+    commandRetries = new Map();
     streamRequests;
     maxWorkers;
     minWorkers;
@@ -234,20 +235,7 @@ export default class WorkerManager {
             getLiveWorkerIds: () => this.workers
                 .filter((w) => w.isConnected() && w.ready)
                 .map((w) => w.id),
-            getBestTargetWorkerId: (excludeWorkerId) => {
-                let best = null;
-                let minLoad = Number.POSITIVE_INFINITY;
-                for (const w of this.workers) {
-                    if (w.id === excludeWorkerId || !w.isConnected())
-                        continue;
-                    const load = this.workerLoad.get(w.id) || 0;
-                    if (load < minLoad) {
-                        minLoad = load;
-                        best = w;
-                    }
-                }
-                return best ? best.id : null;
-            },
+            getBestTargetWorkerId: (excludeWorkerId) => this._getFailoverTargetWorkerId(excludeWorkerId),
             isWorkerHealthyForHandback: (workerId) => {
                 const w = this.workersById.get(workerId);
                 return Boolean(w && w.isConnected() && w.ready && !this.isDestroying);
@@ -368,6 +356,33 @@ export default class WorkerManager {
             logger('info', 'Cluster', 'Health check stopped');
         }
     }
+    _scheduleCommandRetry(callback, delay, reject) {
+        if (this.isDestroying) {
+            reject(new Error('Worker manager shutting down'));
+            return;
+        }
+        const timer = setTimeout(() => {
+            this.commandRetries.delete(timer);
+            if (this.isDestroying)
+                reject(new Error('Worker manager shutting down'));
+            else
+                callback();
+        }, delay);
+        this.commandRetries.set(timer, reject);
+    }
+    _cancelCommandRequests() {
+        const error = new Error('Worker manager shutting down');
+        for (const request of this.pendingRequests.values()) {
+            clearTimeout(request.timeout);
+            request.reject(error);
+        }
+        this.pendingRequests.clear();
+        for (const [timer, reject] of this.commandRetries) {
+            clearTimeout(timer);
+            reject(error);
+        }
+        this.commandRetries.clear();
+    }
     _retryPendingRequestsForWorker(workerId) {
         for (const [requestId, request] of this.pendingRequests.entries()) {
             if (request.workerId === workerId) {
@@ -379,7 +394,7 @@ export default class WorkerManager {
                 }
                 if (request.retryCount < this.maxRetries) {
                     logger('debug', 'Cluster', `Retrying command after worker ${workerId} exit (attempt ${request.retryCount + 1})`);
-                    setTimeout(() => {
+                    this._scheduleCommandRetry(() => {
                         const newWorker = this.getBestWorker();
                         if (newWorker) {
                             this._executeCommand(newWorker, request.type, request.payload, request.resolve, request.reject, request.retryCount + 1, request.isFast, undefined);
@@ -387,7 +402,7 @@ export default class WorkerManager {
                         else {
                             request.reject(new Error('No workers available for retry'));
                         }
-                    }, 500 * 2 ** request.retryCount);
+                    }, 500 * 2 ** request.retryCount, request.reject);
                 }
                 else {
                     request.reject(new Error(`Worker ${workerId} exited before completing request`));
@@ -995,10 +1010,12 @@ export default class WorkerManager {
         this.workerReady.delete(workerId);
         this.workerLoad.delete(workerId);
         this.workerStats.delete(workerId);
+        this.workerHealth.delete(workerId);
+        this.statsUpdateBatch.delete(workerId);
         this.idleWorkers.delete(workerId);
         this.workerStartTime.delete(workerId);
         this.workerUniqueId.delete(workerId);
-        const affectedGuilds = Array.from(this.workerToGuilds.get(workerId) || []);
+        const affectedGuilds = Array.from(this.workerToGuilds.get(workerId) || []).filter((playerKey) => this.guildToWorker.get(playerKey) === workerId);
         this.workerToGuilds.delete(workerId);
         for (const playerKey of affectedGuilds) {
             this.guildToWorker.delete(playerKey);
@@ -1203,6 +1220,23 @@ export default class WorkerManager {
         this.assignGuildToWorker(playerKey, bestWorker);
         return bestWorker;
     }
+    /** Failover must use ready workers and the same pressure model as placement. */
+    _getFailoverTargetWorkerId(excludeWorkerId) {
+        if (this.isDestroying)
+            return null;
+        let best = null;
+        let minCost = Number.POSITIVE_INFINITY;
+        for (const worker of this.workers) {
+            if (worker.id === excludeWorkerId || !worker.isConnected() || !worker.ready)
+                continue;
+            const cost = this._calculateWorkerCost(worker.id);
+            if (cost < minCost) {
+                minCost = cost;
+                best = worker;
+            }
+        }
+        return best?.id ?? null;
+    }
     getBestWorker() {
         if (this.workers.length === 0) {
             const worker = this.forkWorker();
@@ -1237,6 +1271,10 @@ export default class WorkerManager {
         return worker;
     }
     assignGuildToWorker(playerKey, worker) {
+        const previousWorkerId = this.guildToWorker.get(playerKey);
+        if (previousWorkerId !== undefined && previousWorkerId !== worker.id) {
+            this.workerToGuilds.get(previousWorkerId)?.delete(playerKey);
+        }
         this.idleWorkers.delete(worker.id);
         this.guildToWorker.set(playerKey, worker.id);
         if (!this.workerToGuilds.has(worker.id)) {
@@ -1248,7 +1286,7 @@ export default class WorkerManager {
     unassignGuild(playerKey) {
         const workerId = this.guildToWorker.get(playerKey);
         this.guildToWorker.delete(playerKey);
-        if (workerId && this.workerToGuilds.has(workerId)) {
+        if (workerId !== undefined && this.workerToGuilds.has(workerId)) {
             this.workerToGuilds.get(workerId)?.delete(playerKey);
         }
     }
@@ -1318,7 +1356,7 @@ export default class WorkerManager {
             clearTimeout(this.statsUpdateTimer);
             this._flushStatsUpdates();
         }
-        this.pendingRequests.clear();
+        this._cancelCommandRequests();
         this.workerFailureHistory.clear();
         this.statsUpdateBatch.clear();
         this.workerHealth.clear();
@@ -1431,6 +1469,10 @@ export default class WorkerManager {
         });
     }
     _executeCommand(worker, type, payload, resolve, reject, retryCount, isFast, timeoutOverride) {
+        if (this.isDestroying) {
+            reject(new Error('Worker manager shutting down'));
+            return;
+        }
         const ownsPlayerState = PLAYER_STATE_COMMANDS.has(type);
         const requestId = crypto.randomBytes(16).toString('hex');
         const timeoutMs = typeof timeoutOverride === 'number' &&
@@ -1453,12 +1495,12 @@ export default class WorkerManager {
                 if (nodelink?.statsManager?.incrementCommandRetry) {
                     nodelink.statsManager.incrementCommandRetry(type);
                 }
-                setTimeout(() => {
+                this._scheduleCommandRetry(() => {
                     const newWorker = ownsPlayerState
                         ? worker
                         : this.getBestWorker() || worker;
                     this._executeCommand(newWorker, type, payload, resolve, reject, retryCount + 1, isFast, timeoutOverride);
-                }, 500);
+                }, 500, reject);
             }
             else {
                 reject(new Error(`Worker command timeout after ${retryCount + 1} attempts`));
@@ -1536,12 +1578,12 @@ export default class WorkerManager {
                             if (nodelink?.statsManager?.incrementCommandRetry) {
                                 nodelink.statsManager.incrementCommandRetry(type);
                             }
-                            setTimeout(() => {
+                            this._scheduleCommandRetry(() => {
                                 const newWorker = ownsPlayerState
                                     ? worker
                                     : this.getBestWorker() || worker;
                                 this._executeCommand(newWorker, type, payload, resolve, reject, retryCount + 1, isFast, timeoutOverride);
-                            }, 500);
+                            }, 500, reject);
                         }
                         else {
                             reject(new Error(`Worker did not become ready for command '${type}' after ${this.maxRetries + 1} attempts`));
@@ -1563,7 +1605,7 @@ export default class WorkerManager {
                 if (nodelink?.statsManager?.incrementCommandRetry) {
                     nodelink.statsManager.incrementCommandRetry(type);
                 }
-                setTimeout(() => {
+                this._scheduleCommandRetry(() => {
                     const newWorker = ownsPlayerState ? worker : this.getBestWorker();
                     if (newWorker) {
                         this._executeCommand(newWorker, type, payload, resolve, reject, retryCount + 1, isFast, timeoutOverride);
@@ -1571,7 +1613,7 @@ export default class WorkerManager {
                     else {
                         reject(error instanceof Error ? error : new Error(getErrorMessage(error)));
                     }
-                }, 500);
+                }, 500, reject);
             }
             else {
                 reject(error instanceof Error ? error : new Error(getErrorMessage(error)));

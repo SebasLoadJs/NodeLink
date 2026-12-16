@@ -136,6 +136,8 @@ export class Encoder extends Transform {
                 let encoded;
                 if (this.enc.encodeInto) {
                     const written = this.enc.encodeInto(frame, encodedScratch);
+                    if (!Number.isSafeInteger(written) || written < 0 || written > encodedScratch.length)
+                        throw new Error('Invalid Opus encodeInto output length');
                     encoded = Buffer.allocUnsafe(written);
                     encodedScratch.copy(encoded, 0, 0, written);
                 }
@@ -177,17 +179,27 @@ export class Encoder extends Transform {
         cb();
     }
     _destroy(err, cb) {
-        if (this.lib.name === 'opusscript' && this.enc && this.enc.delete) {
-            this.enc.delete();
-        }
+        const encoder = this.enc;
         this.enc = null;
-        if (this.leftover) {
-            if (this.leftoverStorage)
-                bufferPool.release(this.leftoverStorage);
-            this.leftover = null;
-            this.leftoverStorage = null;
+        const storage = this.leftoverStorage;
+        this.leftover = null;
+        this.leftoverStorage = null;
+        let failure = err;
+        try {
+            if (storage)
+                bufferPool.release(storage);
         }
-        cb(err);
+        catch (error) {
+            failure ??= error instanceof Error ? error : new Error(String(error));
+        }
+        try {
+            if (this.lib.name === 'opusscript')
+                encoder?.delete?.();
+        }
+        catch (error) {
+            failure ??= error instanceof Error ? error : new Error(String(error));
+        }
+        cb(failure);
     }
     setBitrate(v) {
         const val = v < 500 ? 500 : Math.min(v, 512000);
@@ -234,6 +246,8 @@ export class Decoder extends Transform {
                 throw new Error('Decoder not ready.');
             if (this.dec.decodeInto) {
                 const written = this.dec.decodeInto(chunk, pcmScratch);
+                if (!Number.isSafeInteger(written) || written < 0 || written > pcmScratch.length)
+                    throw new Error('Invalid Opus decodeInto output length');
                 const out = Buffer.allocUnsafe(written);
                 pcmScratch.copy(out, 0, 0, written);
                 this.push(out);
@@ -248,10 +262,16 @@ export class Decoder extends Transform {
         }
     }
     _destroy(err, cb) {
-        if (this.lib.name === 'opusscript' && this.dec && this.dec.delete) {
-            this.dec.delete();
-        }
+        const decoder = this.dec;
         this.dec = null;
-        cb(err);
+        let failure = err;
+        try {
+            if (this.lib.name === 'opusscript')
+                decoder?.delete?.();
+        }
+        catch (error) {
+            failure ??= error instanceof Error ? error : new Error(String(error));
+        }
+        cb(failure);
     }
 }

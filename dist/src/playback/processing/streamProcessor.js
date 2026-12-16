@@ -40,7 +40,7 @@ const AAC_BUFFER_SIZE = parsePositiveIntEnv('NODELINK_AAC_RING_BYTES', 512 * 102
 const AUDIO_CONSTANTS = Object.freeze({
     pcmFloatFactor: 32767,
     maxDecodesPerTick: 5,
-    decodeIntervalMs: 10
+    // Decoder scheduling is demand-driven.
 });
 const MPEGTS_CONFIG = Object.freeze({
     syncByte: 0x47,
@@ -614,10 +614,10 @@ class BaseAudioResource {
             catch { }
         }
         if (firstPipe?.stopHls) {
-            firstPipe.stopHls();
+            try { firstPipe.stopHls(); } catch { }
         }
         if (firstPipe?.responseStream?.destroyed === false) {
-            firstPipe.responseStream.destroy();
+            try { firstPipe.responseStream.destroy(); } catch { }
         }
         if (firstPipe?._sourceStream && !firstPipe._sourceStream.destroyed) {
             try {
@@ -631,12 +631,13 @@ class BaseAudioResource {
         }
         for (let i = this.pipes.length - 1; i >= 0; i--) {
             const pipe = this.pipes[i];
-            pipe.resume?.();
-            pipe.abort?.();
-            pipe.unpipe?.();
-            pipe.cleanup?.();
+            // A failing teardown hook must not strand this or earlier stages.
+            try { pipe.resume?.(); } catch { }
+            try { pipe.abort?.(); } catch { }
+            try { pipe.unpipe?.(); } catch { }
+            try { pipe.cleanup?.(); } catch { }
             // Keep pipeline listeners for pending error and close events.
-            pipe.destroy?.();
+            try { pipe.destroy?.(); } catch { }
         }
         this.pipes.length = 0;
         this.stream = null;
@@ -811,7 +812,6 @@ class SymphoniaDecoderStream extends Transform {
     isFinished;
     _aborted;
     _isDecoding;
-    _timeoutId;
     _immediateId;
     constructor(options = {}) {
         const { codecRegistryHint, ...streamOptions } = options;
@@ -829,7 +829,6 @@ class SymphoniaDecoderStream extends Transform {
         this.isFinished = false;
         this._aborted = false;
         this._isDecoding = false;
-        this._timeoutId = null;
         this._immediateId = null;
     }
     abort() {
@@ -840,10 +839,6 @@ class SymphoniaDecoderStream extends Transform {
         this._cleanup();
     }
     _cancelTimers() {
-        if (this._timeoutId) {
-            clearTimeout(this._timeoutId);
-            this._timeoutId = null;
-        }
         if (this._immediateId) {
             clearImmediate(this._immediateId);
             this._immediateId = null;
@@ -881,16 +876,9 @@ class SymphoniaDecoderStream extends Transform {
             this._scheduleDecode();
         }
     }
-    _scheduleDecode(delayMs = 0) {
-        if (this._immediateId || this._timeoutId || !this._isDecoderValid())
+    _scheduleDecode() {
+        if (this._immediateId || !this._isDecoderValid())
             return;
-        if (delayMs > 0) {
-            this._timeoutId = setTimeout(() => {
-                this._timeoutId = null;
-                this._decodeLoop();
-            }, delayMs);
-            return;
-        }
         this._immediateId = setImmediate(() => {
             this._immediateId = null;
             this._decodeLoop();
@@ -912,10 +900,9 @@ class SymphoniaDecoderStream extends Transform {
                 return;
             }
         }
-        if (this.readableLength >= this.readableHighWaterMark) {
-            this._scheduleDecode(AUDIO_CONSTANTS.decodeIntervalMs);
+        // _read() wakes decoding when the consumer needs more PCM.
+        if (this.readableLength >= this.readableHighWaterMark)
             return;
-        }
         this._isDecoding = true;
         try {
             let decodeCount = 0;
@@ -931,12 +918,11 @@ class SymphoniaDecoderStream extends Transform {
                 decodeCount++;
                 if (result.samples.length === 0)
                     continue;
-                if (!this.push(result.samples)) {
-                    this._scheduleDecode(AUDIO_CONSTANTS.decodeIntervalMs);
+                if (!this.push(result.samples))
                     return;
-                }
             }
-            this._scheduleDecode();
+            if (this.readableLength < this.readableHighWaterMark)
+                this._scheduleDecode();
         }
         catch (err) {
             this._failDecode(err);
@@ -986,8 +972,7 @@ class SymphoniaDecoderStream extends Transform {
             this.flushCallback = callback;
             if (!this.decoder.initialize(this.codecRegistryHint)) {
                 if ((this.decoder.bufferedBytes ?? 0) === 0) {
-                    this._cleanup();
-                    callback();
+                    this._finishDecode();
                     return;
                 }
                 throw new Error('Symphonia init failed: not enough input data');
@@ -1184,6 +1169,7 @@ class AACDecoderStream extends Transform {
     isConfigured;
     pendingChunk = null;
     ringBuffer;
+    cleaned = false;
     resamplingQuality;
     constructor(options, audioSpecificConfig) {
         super({
@@ -1236,7 +1222,9 @@ class AACDecoderStream extends Transform {
         catch { }
     }
     cleanup() {
-        this.ringBuffer?.dispose();
+        if (this.cleaned) return;
+        this.cleaned = true;
+        try { this.ringBuffer?.dispose(); } catch { }
         const decoder = this.decoder;
         this.decoder = null;
         if (decoder && this.isDecoderReady) {
@@ -1249,9 +1237,10 @@ class AACDecoderStream extends Transform {
         }
         const pending = this.pendingChunk;
         this.pendingChunk = null;
-        pending?.callback();
-        this.pcmConverter?.native.close();
+        const converter = this.pcmConverter;
         this.pcmConverter = null;
+        try { converter?.native.close(); } catch { }
+        pending?.callback();
     }
     _destroy(err, cb) {
         this.cleanup();

@@ -215,6 +215,8 @@ export class Player {
   private _playbackRevision = 0
   private _isSeeking = false
   private _isStopping = false
+  private _voiceReconnectPending = false
+  private _voiceTimingSuspended = false
   private _pausedAtPosition: number | undefined = undefined
   public stuckRecoveryCount = 0
   private _positionAtRecoveryStart = 0
@@ -660,6 +662,9 @@ export class Player {
     if (this.destroying) return
     const previousStatus = this.connStatus
     this.connStatus = state.status
+    if (previousStatus === 'connected' && state.status !== 'connected') {
+      this._suspendVoiceTiming()
+    }
     const crossedConnectedBoundary =
       previousStatus !== state.status &&
       (previousStatus === 'connected' || state.status === 'connected')
@@ -678,10 +683,15 @@ export class Player {
         'Player',
         `Voice connection established for guild ${this.guildId} in session ${this.session.id}`
       )
-      this.emitEvent(GatewayEvents.PLAYER_CONNECTED, {
-        guildId: this.guildId,
-        voice: structuredClone(this.voice)
-      })
+      const notifyConnected =
+        previousStatus !== 'connected' || this._voiceReconnectPending
+      this._voiceReconnectPending = false
+      if (notifyConnected) {
+        this.emitEvent(GatewayEvents.PLAYER_CONNECTED, {
+          guildId: this.guildId,
+          voice: structuredClone(this.voice)
+        })
+      }
       /* INFO: The connect callback can already have started the packet timer. */
       if (
         this.track &&
@@ -703,17 +713,19 @@ export class Player {
           `Preserved paused state on reconnection for guild ${this.guildId}`
         )
       }
+      this._resumeVoiceTiming()
     } else if (state.status === 'connecting') {
-      if (previousStatus !== 'disconnected' || this.connection?.audioStream) {
+      if (
+        previousStatus === 'connected' ||
+        this._voiceReconnectPending ||
+        this.connection?.audioStream
+      ) {
         logger(
           'info',
           'Player',
           `Voice connection is reconnecting for guild ${this.guildId}`
         )
-        this.emitEvent(GatewayEvents.PLAYER_RECONNECTING, {
-          guildId: this.guildId,
-          voice: structuredClone(this.voice)
-        })
+        this._emitVoiceReconnecting()
       }
     } else if (state.status === 'disconnected') {
       const reason = state.reason
@@ -756,6 +768,34 @@ export class Player {
     if (crossedConnectedBoundary) this._stuckTime = 0
   }
 
+  private _suspendVoiceTiming(): void {
+    this._voiceTimingSuspended = true
+    if (this._fadeTimers.trackEnd) clearTimeout(this._fadeTimers.trackEnd)
+    this._fadeTimers.trackEnd = null
+    this._clearCrossfadeTimer()
+  }
+
+  private _resumeVoiceTiming(playing = this.connection?.playerState?.status === 'playing'): void {
+    if (!this._voiceTimingSuspended || this.connStatus !== 'connected' || this.destroying) return
+    if (this.track && !this.isPaused && !playing) return
+    this._voiceTimingSuspended = false
+    if (!this.track || this.isPaused || this._isStopping) return
+    const position = this._realPosition()
+    if (!this.nextResourceIsCrossfade || !this._rescheduleCrossfade(position)) {
+      this._fading('trackEndSchedule', { startPosition: position })
+    }
+  }
+
+  private _emitVoiceReconnecting(): void {
+    this._suspendVoiceTiming()
+    if (this._voiceReconnectPending) return
+    this._voiceReconnectPending = true
+    this.emitEvent(GatewayEvents.PLAYER_RECONNECTING, {
+      guildId: this.guildId,
+      voice: structuredClone(this.voice)
+    })
+  }
+
   /**
    * Handles player state changes emitted by the voice connection.
    */
@@ -766,6 +806,8 @@ export class Player {
       'Player',
       `Player state change for guild ${this.guildId} in session ${this.session.id}: ${state.status} (reason: ${state.reason})`
     )
+
+    if (state.status === 'playing') this._resumeVoiceTiming(true)
 
     const endReason = state.reason as EndReason | undefined
     const endingReasons: EndReason[] = [
@@ -943,10 +985,7 @@ export class Player {
         'Player',
         `Voice library reports reconnecting for guild ${this.guildId}`
       )
-      this.emitEvent(GatewayEvents.PLAYER_RECONNECTING, {
-        guildId: this.guildId,
-        voice: structuredClone(this.voice)
-      })
+      this._emitVoiceReconnecting()
     }
   }
 
@@ -4644,7 +4683,8 @@ export class Player {
     }
 
     if (action === 'trackEndSchedule') {
-      if (!this.track?.info) return false
+      if (!this.track?.info || this.isPaused || this._voiceTimingSuspended) return false
+      const scheduledTrack = this.track
       const endTime = this.track.endTime
       const hasEndTime = endTime !== undefined && endTime > 0
       const total = hasEndTime ? endTime : this.track.info.length || 0
@@ -4678,6 +4718,8 @@ export class Player {
       }
 
       timers.trackEnd = setTimeout(() => {
+        timers.trackEnd = null
+        if (this.isPaused || this._voiceTimingSuspended || this.track !== scheduledTrack) return
         const stream = this.connection?.audioStream as AudioResource | undefined
         if (stream) {
           if (hasFade && teSection) {
@@ -4702,10 +4744,12 @@ export class Player {
 
           if (fadeType !== 'volume' && hasFade) {
             const safetyTimeout = fadeDuration * 2 + 1500
-            const trackId = this.track?.info.identifier
-            setTimeout(() => {
+            timers.trackEnd = setTimeout(() => {
+              timers.trackEnd = null
               if (
-                this.track?.info.identifier === trackId &&
+                this.track === scheduledTrack &&
+                !this.isPaused &&
+                !this._voiceTimingSuspended &&
                 !this.isUpdatingTrack &&
                 !this._isStopping
               ) {
@@ -4716,7 +4760,8 @@ export class Player {
                 )
                 this.connection?.stop(EndReasons.FINISHED)
               }
-            }, safetyTimeout).unref?.()
+            }, safetyTimeout)
+            timers.trackEnd.unref?.()
           } else if (fadeDuration === 0) {
             if (this.track && !this.isUpdatingTrack && !this._isStopping) {
               logger(
@@ -4727,10 +4772,12 @@ export class Player {
               this.connection?.stop(EndReasons.FINISHED)
             }
           } else {
-            const trackId = this.track?.info.identifier
-            setTimeout(() => {
+            timers.trackEnd = setTimeout(() => {
+              timers.trackEnd = null
               if (
-                this.track?.info.identifier === trackId &&
+                this.track === scheduledTrack &&
+                !this.isPaused &&
+                !this._voiceTimingSuspended &&
                 !this.isUpdatingTrack &&
                 !this._isStopping
               ) {
@@ -4741,12 +4788,9 @@ export class Player {
                 )
                 this.connection?.stop(EndReasons.FINISHED)
               }
-            }, fadeDuration + 100).unref?.()
+            }, fadeDuration + 100)
+            timers.trackEnd.unref?.()
           }
-        }
-        if (timers.trackEnd) {
-          clearTimeout(timers.trackEnd)
-          timers.trackEnd = null
         }
       }, delay)
       timers.trackEnd.unref?.()
@@ -5041,7 +5085,7 @@ export class Player {
       !this.nextResourceIsCrossfade ||
       this.nextResource ||
       !stream?.prepareCrossfade ||
-      this.isPaused
+      this.isPaused || this._voiceTimingSuspended
     ) {
       return false
     }
@@ -5081,6 +5125,7 @@ export class Player {
 
     this._crossfadePrepareTimer = setTimeout(() => {
       this._crossfadePrepareTimer = null
+      if (this._voiceTimingSuspended || this.isPaused || token !== this._crossfadeToken) return
       this._prepareCrossfadeResource(token, payload).catch((error) => {
         logger(
           'error',
@@ -5250,6 +5295,7 @@ export class Player {
       !this.nextResource ||
       !stream?.startCrossfade ||
       this.isPaused ||
+      this._voiceTimingSuspended ||
       this.track.info.isStream
     ) {
       return false
@@ -5285,9 +5331,9 @@ export class Player {
 
     this._crossfadeTimer = setTimeout(() => {
       this._crossfadeTimer = null
-      if (token !== this._crossfadeToken || this.isPaused) return
+      if (token !== this._crossfadeToken || this.isPaused || this._voiceTimingSuspended) return
       const attemptStart = () => {
-        if (token !== this._crossfadeToken || this.isPaused) return
+        if (token !== this._crossfadeToken || this.isPaused || this._voiceTimingSuspended) return
         const currentPosition = this._realPosition()
         const remaining = Math.max(1, total - currentPosition)
         const currentPipelineLead = this._getPipelineLeadMs(
