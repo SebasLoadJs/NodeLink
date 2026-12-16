@@ -1,0 +1,59 @@
+name: Validate NodeLink 3.10 integration
+on:
+  push:
+    branches: ['validation/core-v310']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    env:
+      HUSKY: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 681c5aa97cf5c42d2be79791eda82f817133ebdf
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Verify candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "681c5aa97cf5c42d2be79791eda82f817133ebdf"
+          node --version
+      - name: Install dependencies
+        run: |
+          if test -f package-lock.json; then npm ci; else npm install --no-audit --no-fund; fi
+      - run: npm run type-check
+      - run: npm run build
+      - name: Check generated output
+        run: git diff --exit-code -- dist/
+  bun:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      HUSKY: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 681c5aa97cf5c42d2be79791eda82f817133ebdf
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+      - name: Verify candidate
+        run: |
+          test "$(git rev-parse HEAD)" = "681c5aa97cf5c42d2be79791eda82f817133ebdf"
+          bun --version
+      - run: bun install
+      - run: bun run type-check
+      - run: bun run build
+      - name: Check generated output
+        run: git diff --exit-code -- dist/
