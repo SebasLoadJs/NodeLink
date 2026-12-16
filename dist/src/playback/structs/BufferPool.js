@@ -77,7 +77,8 @@ class BufferPool {
             if (buffer) {
                 this.reuseHits++;
                 this.totalBytes -= alignedSize;
-                if (pool.length === 0) this.pools.delete(alignedSize);
+                if (pool.length === 0)
+                    this.pools.delete(alignedSize);
                 this.checkedOut.add(buffer);
                 return buffer;
             }

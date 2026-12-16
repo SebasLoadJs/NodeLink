@@ -883,7 +883,8 @@ const openLoadStream = async (id, payload, signal) => {
             loudnessNormalizer: runtime.options.playback?.audio?.loudnessNormalizer ?? false
         }, (payload.volume ?? 100) / 100, null, true);
         if (signal.aborted) {
-            if (!('exception' in resource)) resource.destroy();
+            if (!('exception' in resource))
+                resource.destroy();
             signal.throwIfAborted();
         }
         if ('exception' in resource) {

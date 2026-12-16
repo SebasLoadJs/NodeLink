@@ -540,15 +540,19 @@ export class Player {
     }
     _suspendVoiceTiming() {
         this._voiceTimingSuspended = true;
-        if (this._fadeTimers.trackEnd) clearTimeout(this._fadeTimers.trackEnd);
+        if (this._fadeTimers.trackEnd)
+            clearTimeout(this._fadeTimers.trackEnd);
         this._fadeTimers.trackEnd = null;
         this._clearCrossfadeTimer();
     }
     _resumeVoiceTiming(playing = this.connection?.playerState?.status === 'playing') {
-        if (!this._voiceTimingSuspended || this.connStatus !== 'connected' || this.destroying) return;
-        if (this.track && !this.isPaused && !playing) return;
+        if (!this._voiceTimingSuspended || this.connStatus !== 'connected' || this.destroying)
+            return;
+        if (this.track && !this.isPaused && !playing)
+            return;
         this._voiceTimingSuspended = false;
-        if (!this.track || this.isPaused || this._isStopping) return;
+        if (!this.track || this.isPaused || this._isStopping)
+            return;
         const position = this._realPosition();
         if (!this.nextResourceIsCrossfade || !this._rescheduleCrossfade(position)) {
             this._fading('trackEndSchedule', { startPosition: position });
@@ -571,7 +575,8 @@ export class Player {
         if (this.destroying)
             return;
         logger('debug', 'Player', `Player state change for guild ${this.guildId} in session ${this.session.id}: ${state.status} (reason: ${state.reason})`);
-        if (state.status === 'playing') this._resumeVoiceTiming(true);
+        if (state.status === 'playing')
+            this._resumeVoiceTiming(true);
         const endReason = state.reason;
         const endingReasons = [
             EndReasons.STOPPED,
@@ -3611,7 +3616,8 @@ export class Player {
         logger('debug', 'Crossfade', `Scheduling next track preparation for guild ${this.guildId} in ${Math.round(delay)}ms (${Math.round(remainingMs)}ms remaining, lead: ${prepLeadMs}ms)`);
         this._crossfadePrepareTimer = setTimeout(() => {
             this._crossfadePrepareTimer = null;
-            if (this._voiceTimingSuspended || this.isPaused || token !== this._crossfadeToken) return;
+            if (this._voiceTimingSuspended || this.isPaused || token !== this._crossfadeToken)
+                return;
             this._prepareCrossfadeResource(token, payload).catch((error) => {
                 logger('error', 'Crossfade', `Crossfade preload failed for guild ${this.guildId}: ${error.message}`);
             });

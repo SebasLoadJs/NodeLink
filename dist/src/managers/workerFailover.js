@@ -108,7 +108,8 @@ export class WorkerFailoverCoordinator {
             const snapshot = withAdjustedPosition(record.state);
             try {
                 const res = await this.hooks.executeOnWorker(targetId, 'restorePlayer', { snapshot });
-                if (this.destroyed) return;
+                if (this.destroyed)
+                    return;
                 if (!res?.restored) {
                     throw new Error('restorePlayer returned restored=false');
                 }
@@ -121,7 +122,8 @@ export class WorkerFailoverCoordinator {
                 });
             }
             catch (err) {
-                if (this.destroyed) return;
+                if (this.destroyed)
+                    return;
                 logger('warn', 'Cluster', `Failover failed for ${record.playerKey} -> worker ${targetId}: ${err instanceof Error ? err.message : String(err)}`);
                 this.records.delete(record.playerKey);
                 this.hooks.onUnrecoverablePlayers(deadWorkerId, [record.playerKey]);

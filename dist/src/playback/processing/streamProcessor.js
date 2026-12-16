@@ -614,10 +614,16 @@ class BaseAudioResource {
             catch { }
         }
         if (firstPipe?.stopHls) {
-            try { firstPipe.stopHls(); } catch { }
+            try {
+                firstPipe.stopHls();
+            }
+            catch { }
         }
         if (firstPipe?.responseStream?.destroyed === false) {
-            try { firstPipe.responseStream.destroy(); } catch { }
+            try {
+                firstPipe.responseStream.destroy();
+            }
+            catch { }
         }
         if (firstPipe?._sourceStream && !firstPipe._sourceStream.destroyed) {
             try {
@@ -632,12 +638,27 @@ class BaseAudioResource {
         for (let i = this.pipes.length - 1; i >= 0; i--) {
             const pipe = this.pipes[i];
             // A failing teardown hook must not strand this or earlier stages.
-            try { pipe.resume?.(); } catch { }
-            try { pipe.abort?.(); } catch { }
-            try { pipe.unpipe?.(); } catch { }
-            try { pipe.cleanup?.(); } catch { }
+            try {
+                pipe.resume?.();
+            }
+            catch { }
+            try {
+                pipe.abort?.();
+            }
+            catch { }
+            try {
+                pipe.unpipe?.();
+            }
+            catch { }
+            try {
+                pipe.cleanup?.();
+            }
+            catch { }
             // Keep pipeline listeners for pending error and close events.
-            try { pipe.destroy?.(); } catch { }
+            try {
+                pipe.destroy?.();
+            }
+            catch { }
         }
         this.pipes.length = 0;
         this.stream = null;
@@ -1222,9 +1243,13 @@ class AACDecoderStream extends Transform {
         catch { }
     }
     cleanup() {
-        if (this.cleaned) return;
+        if (this.cleaned)
+            return;
         this.cleaned = true;
-        try { this.ringBuffer?.dispose(); } catch { }
+        try {
+            this.ringBuffer?.dispose();
+        }
+        catch { }
         const decoder = this.decoder;
         this.decoder = null;
         if (decoder && this.isDecoderReady) {
@@ -1239,7 +1264,10 @@ class AACDecoderStream extends Transform {
         this.pendingChunk = null;
         const converter = this.pcmConverter;
         this.pcmConverter = null;
-        try { converter?.native.close(); } catch { }
+        try {
+            converter?.native.close();
+        }
+        catch { }
         pending?.callback();
     }
     _destroy(err, cb) {
