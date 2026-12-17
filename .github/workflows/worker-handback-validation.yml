@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 652c955e169d69b3dbc9e725c7aa9ab876058028
+          ref: f02ad855ee2f37849cd8e6e368f9bb2cd08a8016
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -23,8 +23,8 @@ jobs:
       - run: bun install
       - run: bun run type-check
       - run: bun run build
-      - name: Show compiler output
-        run: git diff -- dist/
+      - name: Verify generated output
+        run: git diff --exit-code -- dist/
       - name: Test real NodeLink playback workers using IPC
         shell: bash
         run: |
@@ -125,7 +125,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 652c955e169d69b3dbc9e725c7aa9ab876058028
+          ref: f02ad855ee2f37849cd8e6e368f9bb2cd08a8016
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
