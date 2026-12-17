@@ -1,0 +1,186 @@
+name: Validate conditional handback and real worker IPC
+on:
+  push:
+    branches: ['validation/worker-handback-candidate-v310']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ipc:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HUSKY: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 652c955e169d69b3dbc9e725c7aa9ab876058028
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bun run type-check
+      - run: bun run build
+      - name: Show compiler output
+        run: git diff -- dist/
+      - name: Test real NodeLink playback workers using IPC
+        shell: bash
+        run: |
+          cat > config.ts <<'CONFIG'
+          import { config } from './config.default.ts'
+          for (const source of Object.values(config.sources)) {
+            if (source && typeof source === 'object' && 'enabled' in source) source.enabled = false
+          }
+          config.plugins = []
+          config.logging.level = 'warn'
+          export default config
+          CONFIG
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { fork } from 'node:child_process'
+          import { randomUUID } from 'node:crypto'
+          import { once } from 'node:events'
+          const children = []
+          async function spawnWorker() {
+            const child = fork('./dist/src/workers/main.js', [], { silent: true, execArgv: [] })
+            children.push(child)
+            child.stdout.pipe(process.stdout)
+            child.stderr.pipe(process.stderr)
+            const pending = new Map()
+            let readyResolve, readyReject
+            const ready = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject })
+            const timer = setTimeout(() => readyReject(new Error('worker readiness timeout')), 15000)
+            child.on('message', msg => {
+              if (msg.type === 'ready') { clearTimeout(timer); readyResolve() }
+              if (msg.type !== 'commandResult') return
+              const p = pending.get(msg.requestId)
+              if (!p) return
+              pending.delete(msg.requestId)
+              clearTimeout(p.timer)
+              if (msg.error) p.reject(new Error(msg.error)); else p.resolve(msg.payload)
+            })
+            child.on('exit', (code, signal) => {
+              clearTimeout(timer)
+              const e = new Error('worker exited: ' + code + '/' + signal)
+              readyReject(e)
+              for (const p of pending.values()) { clearTimeout(p.timer); p.reject(e) }
+              pending.clear()
+            })
+            child.on('error', readyReject)
+            await ready
+            return { pid: child.pid, call(type, payload) {
+              const requestId = randomUUID()
+              return new Promise((resolve, reject) => {
+                const timer = setTimeout(() => { pending.delete(requestId); reject(new Error('IPC timeout: ' + type)) }, 10000)
+                pending.set(requestId, { resolve, reject, timer })
+                child.send({ type, requestId, payload }, err => {
+                  if (err) { clearTimeout(timer); pending.delete(requestId); reject(err) }
+                })
+              })
+            } }
+          }
+          const keys = { sessionId: 'test-session', guildId: '123456789012345678' }
+          const snapshot = { ...keys, userId: '123456789012345679', volume: 42, isPaused: true }
+          try {
+            const a = await spawnWorker()
+            const b = await spawnWorker()
+            assert.notEqual(a.pid, b.pid)
+            assert.equal((await a.call('createPlayer', snapshot)).created, true)
+            assert.equal((await a.call('getPlayerHandoffState', keys)).found, true)
+            assert.equal((await b.call('restorePlayer', { snapshot, restorationId: 'A' })).restored, true)
+            assert.equal((await b.call('restorePlayer', { snapshot, restorationId: 'A' })).restored, true)
+            assert.equal((await b.call('restorePlayer', { snapshot: { ...snapshot, volume: 81 }, restorationId: 'B' })).restored, false)
+            assert.equal((await b.call('getPlayerHandoffState', keys)).snapshot.volume, 42)
+            assert.equal((await b.call('destroyPlayer', { ...keys, silent: true, restorationId: 'B' })).destroyed, false)
+            assert.equal((await b.call('getPlayerHandoffState', keys)).found, true)
+            assert.equal((await b.call('destroyPlayer', { ...keys, silent: true, restorationId: 'A' })).destroyed, true)
+            assert.equal((await b.call('getPlayerHandoffState', keys)).found, false)
+            assert.equal((await b.call('createPlayer', snapshot)).created, true)
+            assert.equal((await b.call('destroyPlayer', { ...keys, silent: true, restorationId: 'A' })).destroyed, false)
+            assert.equal((await b.call('getPlayerHandoffState', keys)).found, true)
+            const donor = await a.call('getPlayerHandoffState', keys)
+            assert.equal(donor.found, true)
+            assert.equal(typeof donor.instanceId, 'string')
+            assert.equal((await a.call('destroyPlayer', { ...keys, silent: true, instanceId: donor.instanceId })).destroyed, true)
+            assert.equal((await a.call('createPlayer', snapshot)).created, true)
+            const recreated = await a.call('getPlayerHandoffState', keys)
+            assert.notEqual(recreated.instanceId, donor.instanceId)
+            assert.equal((await a.call('destroyPlayer', { ...keys, silent: true, instanceId: donor.instanceId })).destroyed, false)
+            assert.equal((await a.call('getPlayerHandoffState', keys)).found, true)
+            console.log('PASS real worker IPC: same-ID retry, different-ID refusal, conditional cleanup and recreated player protection')
+          } finally {
+            await Promise.all(children.map(async child => {
+              if (child.exitCode !== null || child.signalCode !== null) return
+              const done = once(child, 'exit')
+              child.kill('SIGKILL')
+              await done
+            }))
+          }
+          NODE
+  handback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 652c955e169d69b3dbc9e725c7aa9ab876058028
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+      - run: HUSKY=0 bun install
+      - run: bun run build
+      - name: Verify handback ownership and conditional cleanup
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { setImmediate as settle } from 'node:timers/promises'
+          import { WorkerFailoverCoordinator } from './dist/src/managers/workerFailover.js'
+          for (const mode of ['removed','reassigned','owner-removed','normal','target-unhealthy']) {
+            let release, restoreStarted = false, owner, healthy = true, provisionalId
+            const pending = new Promise(resolve => { release = resolve })
+            const assigned = [], destroyed = []
+            const state = { sessionId: 'test', guildId: 'guild', userId: 'user', voice: {}, isPaused: true }
+            const key = 'test:guild'
+            const c = new WorkerFailoverCoordinator({
+              getLiveWorkerIds: () => [2,3,4],
+              getBestTargetWorkerId: () => 2,
+              getAssignedWorkerId: () => owner,
+              isWorkerHealthyForHandback: () => healthy,
+              assignGuild: (key, worker) => { owner = worker; assigned.push(worker) },
+              unassignGuild: () => { owner = undefined },
+              executeOnWorker: (worker, type, payload) => {
+                if (type === 'restorePlayer' && worker === 2) return Promise.resolve({ restored: true })
+                if (type === 'getPlayerHandoffState') return Promise.resolve({ found: true, snapshot: state, instanceId: 'donor-id' })
+                if (type === 'restorePlayer') { restoreStarted = true; provisionalId = payload.restorationId; return pending }
+                if (type === 'destroyPlayer') destroyed.push({ worker, ...payload })
+                return Promise.resolve({})
+              },
+              onUnrecoverablePlayers: () => {}
+            })
+            c.updateState(1, state)
+            c.scheduleFailover(1, [key])
+            await settle()
+            c.scheduleGradualHandback(3)
+            await settle()
+            assert.equal(restoreStarted, true)
+            if (mode === 'removed') { owner = undefined; c.removeState(key) }
+            else if (mode === 'reassigned') { owner = 4; c.updateState(4, state) }
+            else if (mode === 'owner-removed') owner = undefined
+            else if (mode === 'target-unhealthy') healthy = false
+            release({ restored: true })
+            await settle()
+            console.log(JSON.stringify({mode, assigned, destroyed, owner}))
+            c.destroy()
+            const normal = mode === 'normal'
+            assert.deepEqual(assigned, normal ? [2,3] : [2], mode)
+            assert.equal(destroyed.length, 1, mode)
+            assert.equal(destroyed[0].worker, normal ? 2 : 3, mode)
+            if (normal) assert.equal(destroyed[0].instanceId, 'donor-id')
+            else assert.equal(destroyed[0].restorationId, provisionalId)
+            console.log('PASS', mode)
+          }
+          NODE
