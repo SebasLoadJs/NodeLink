@@ -18,14 +18,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 8e49226f029c6d54e67a2dbc624ae4f902a6c474
+          ref: cbe68040b31cfdd8d292944b2a03f7dd26e561a3
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
       - name: Verify candidate
         run: |
-          test "$(git rev-parse HEAD)" = "8e49226f029c6d54e67a2dbc624ae4f902a6c474"
+          test "$(git rev-parse HEAD)" = "cbe68040b31cfdd8d292944b2a03f7dd26e561a3"
           node --version
       - name: Install dependencies
         run: |
@@ -42,7 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 8e49226f029c6d54e67a2dbc624ae4f902a6c474
+          ref: cbe68040b31cfdd8d292944b2a03f7dd26e561a3
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -50,7 +50,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - name: Verify candidate
         run: |
-          test "$(git rev-parse HEAD)" = "8e49226f029c6d54e67a2dbc624ae4f902a6c474"
+          test "$(git rev-parse HEAD)" = "cbe68040b31cfdd8d292944b2a03f7dd26e561a3"
           bun --version
       - run: bun install
       - run: bun run type-check
