@@ -1,0 +1,77 @@
+name: Validate provisional failover restoration
+on:
+  push:
+    branches: ['validation/stale-restore-candidate-v310']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HUSKY: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dab7057e3fa4d47d2a632a0e8ba353147071df96
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install
+      - run: bun run type-check
+      - run: bun run build
+      - name: Show compiler output changes
+        run: git diff -- dist/
+      - name: Regression against built coordinator
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { setImmediate as settle } from 'node:timers/promises'
+          import { WorkerFailoverCoordinator } from './dist/src/managers/workerFailover.js'
+          for (const mode of ['removed', 'reassigned', 'owner-changed', 'normal', 'periodic', 'duplicate', 'stale-rejection']) {
+            let release, reject
+            const pending = new Promise((resolve, fail) => { release = resolve; reject = fail })
+            const assigned = [], restores = [], rollback = [], lost = []
+            let owner
+            const c = new WorkerFailoverCoordinator({
+              getLiveWorkerIds: () => [2, 3],
+              getAssignedWorkerId: () => owner,
+              getBestTargetWorkerId: () => 2,
+              isWorkerHealthyForHandback: () => true,
+              assignGuild: (key, worker) => assigned.push({ key, worker }),
+              unassignGuild: () => {},
+              executeOnWorker: (_worker, command, payload) => {
+                if (command === 'restorePlayer') { restores.push(payload); return pending }
+                if (command === 'destroyPlayer') rollback.push(payload)
+                return Promise.resolve({ destroyed: true })
+              },
+              onUnrecoverablePlayers: (_worker, keys) => lost.push(...keys)
+            })
+            const state = { sessionId: 'synthetic-session', guildId: 'synthetic-guild',
+              capturedAt: Date.now(), isPaused: true, position: 0,
+              voice: { endpoint: 'synthetic', token: 'test', sessionId: 'test' } }
+            const key = state.sessionId + ':' + state.guildId
+            c.updateState(1, state)
+            c.scheduleFailover(1, [key])
+            assert.equal(restores.length, 1)
+            if (mode === 'removed' || mode === 'stale-rejection') c.removeState(key)
+            if (mode === 'reassigned') c.updateState(3, { ...state, position: 500 })
+            if (mode === 'owner-changed') owner = 3
+            if (mode === 'periodic') c.updateState(1, { ...state, position: 500 })
+            if (mode === 'duplicate') c.scheduleFailover(1, [key])
+            if (mode === 'stale-rejection') reject(new Error('late failure'))
+            else release({ restored: true })
+            await settle()
+            const stale = ['removed', 'reassigned', 'owner-changed', 'stale-rejection'].includes(mode)
+            assert.equal(restores.length, 1, mode)
+            assert.equal(assigned.length, stale ? 0 : 1, mode)
+            assert.equal(rollback.length, stale ? 1 : 0, mode)
+            assert.equal(lost.length, 0, mode)
+            if (stale) assert.equal(rollback[0].restorationId, restores[0].restorationId)
+            console.log('PASS', mode)
+            c.destroy()
+          }
+          NODE
