@@ -1,0 +1,71 @@
+name: Verify command socket backpressure
+on:
+  push:
+    branches: ['validation/ipc-socket-backpressure-v310']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a6cded0ae7c86f94b74b881be7aec713999b7655
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify one delivery when TCP buffers report backpressure
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import net from 'node:net'
+          import { once } from 'node:events'
+          import v8 from 'node:v8'
+          import WorkerManager from './dist/src/managers/workerManager.js'
+          const server = net.createServer()
+          server.listen(0, '127.0.0.1')
+          await once(server, 'listening')
+          const accepted = once(server, 'connection')
+          const socket = net.createConnection({ host: '127.0.0.1', port: server.address().port, highWaterMark: 1 })
+          await once(socket, 'connect')
+          const [peer] = await accepted
+          let timer
+          try {
+            const data = []
+            const frame = new Promise((resolve, reject) => {
+              timer = setTimeout(() => reject(new Error('frame timeout')), 3000)
+              peer.on('data', chunk => {
+                data.push(chunk)
+                const buf = Buffer.concat(data)
+                if (buf.length >= 6 && buf.length >= 6 + buf[0] + buf.readUInt32BE(2)) resolve(buf)
+              })
+            })
+            let backpressure = 0
+            const write = socket.write.bind(socket)
+            socket.write = (...args) => { const ok = write(...args); if (!ok) backpressure++; return ok }
+            const ipc = []
+            const manager = Object.assign(Object.create(WorkerManager.prototype), { commandSockets: new Map([[1, socket]]) })
+            const worker = { id: 1, isConnected: () => true, send: msg => ipc.push(msg) }
+            assert.equal(manager._sendWorkerCommand(worker, 'playerCommand', 'test-request', { command: 'play' }), true)
+            const buf = await frame
+            const idSize = buf[0]
+            assert.equal(buf.subarray(6, 6 + idSize).toString(), 'test-request')
+            assert.equal(v8.deserialize(buf.subarray(6 + idSize)).type, 'playerCommand')
+            console.log(JSON.stringify({ backpressure, socketFrames: 1, ipcFallbacks: ipc.length }))
+            assert.ok(backpressure > 0, 'real socket must report backpressure')
+            assert.equal(ipc.length, 0, 'accepted socket frame must not be sent again via IPC')
+            // With no socket, IPC is still the fallback.
+            manager.commandSockets.clear()
+            assert.equal(manager._sendWorkerCommand(worker, 'playerCommand', 'fallback', {}), true)
+            assert.equal(ipc.length, 1)
+            console.log('PASS socket backpressure and unavailable-socket fallback')
+          } finally {
+            clearTimeout(timer)
+            socket.destroy()
+            peer.destroy()
+            await new Promise(resolve => server.close(resolve))
+          }
+          NODE
