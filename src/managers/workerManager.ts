@@ -1247,11 +1247,11 @@ export default class WorkerManager {
 
     try {
       socket.cork()
-      const okHeader = socket.write(header)
-      const okId = socket.write(idBuf)
-      const okPayload = socket.write(payloadBuf)
+      socket.write(header)
+      socket.write(idBuf)
+      socket.write(payloadBuf)
       socket.uncork()
-      return okHeader && okId && okPayload
+      return true
     } catch {
       this._removeCommandSocket(socket)
       try {
