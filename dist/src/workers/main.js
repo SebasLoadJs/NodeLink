@@ -102,6 +102,7 @@ const HIBERNATION_TIMEOUT = config.cluster?.hibernation?.timeoutMs || 20 * 60 * 
 const logging = config.logging;
 initLogger({ logging });
 const players = new Map();
+const restorationIds = new WeakMap();
 const guildQueues = new Map();
 const activeStreams = new Map();
 const streamLifecycle = {
@@ -1327,7 +1328,7 @@ function startTimers(hibernating = false) {
                     logger('error', 'Worker', `Error during player update for guild ${player.guildId}: ${getErrorMessage(updateError)}`, updateError);
                 }
             }
-            if (player && (player.track || player.voice)) {
+            if (player && !player._isRestoring && (player.track || player.voice)) {
                 try {
                     handoffSnapshots.push(player.exportHandoffState('periodicIpc'));
                 }
@@ -1650,10 +1651,10 @@ async function processQueue(queueKey) {
                 break;
             }
             case 'destroyPlayer': {
-                const { sessionId, guildId, silent } = (payload ?? {});
+                const { sessionId, guildId, silent, restorationId } = (payload ?? {});
                 const playerKey = `${sessionId}:${guildId}`;
                 const player = players.get(playerKey);
-                if (player) {
+                if (player && (restorationId === undefined || restorationIds.get(player) === restorationId)) {
                     player.destroy(false);
                     players.delete(playerKey);
                     if (process.connected && !silent) {
@@ -1680,7 +1681,7 @@ async function processQueue(queueKey) {
                 break;
             }
             case 'restorePlayer': {
-                const { snapshot } = (payload ?? {});
+                const { snapshot, restorationId } = (payload ?? {});
                 if (!snapshot) {
                     result = { restored: false, reason: 'Missing snapshot payload' };
                     break;
@@ -1689,27 +1690,42 @@ async function processQueue(queueKey) {
                 const playerKey = `${sessionId}:${guildId}`;
                 logger('info', 'Worker', `Restoring player for guild ${guildId} (session: ${sessionId}) (position: ${position}ms, paused: ${isPaused})`);
                 const PlayerClass = await getPlayerClass();
+                const existing = players.get(playerKey);
+                if (restorationId !== undefined && existing) {
+                    result = { restored: restorationIds.get(existing) === restorationId && !existing._isRestoring };
+                    break;
+                }
                 const player = new PlayerClass({
                     nodelink: nodelink,
                     session: createWorkerSession(sessionId, guildId, userId),
                     guildId
                 });
                 player._isRestoring = true;
+                if (restorationId !== undefined)
+                    restorationIds.set(player, restorationId);
                 players.set(playerKey, player);
-                if (voice)
-                    player.updateVoice(voice);
-                if (volume)
-                    player.volume(volume);
-                if (filters && Object.keys(filters).length > 0)
-                    player.setFilters(filters);
-                if (track) {
-                    await player.play({ ...track, startTime: position });
-                    if (isPaused) {
-                        player.pause(true);
+                try {
+                    if (voice)
+                        player.updateVoice(voice);
+                    if (volume)
+                        player.volume(volume);
+                    if (filters && Object.keys(filters).length > 0)
+                        player.setFilters(filters);
+                    if (track) {
+                        await player.play({ ...track, startTime: position });
+                        if (isPaused)
+                            player.pause(true);
                     }
+                    player._isRestoring = false;
+                    result = { restored: true };
                 }
-                player._isRestoring = false;
-                result = { restored: true };
+                catch (error) {
+                    if (players.get(playerKey) === player) {
+                        players.delete(playerKey);
+                        player.destroy(false);
+                    }
+                    throw error;
+                }
                 break;
             }
             case 'getPlayerHandoffState': {
@@ -1907,9 +1923,11 @@ async function processQueue(queueKey) {
 function enqueueCommand(type, requestId, payload) {
     if (!type || !requestId)
         return;
-    const guildIdFromPayload = payload && typeof payload === 'object' && 'guildId' in payload
-        ? payload.guildId || 'global'
-        : 'global';
+    const guildIdFromPayload = type === 'restorePlayer'
+        ? payload?.snapshot?.guildId || 'global'
+        : payload && typeof payload === 'object' && 'guildId' in payload
+            ? payload.guildId || 'global'
+            : 'global';
     const queueKey = PARALLEL_COMMANDS.has(type)
         ? `parallel:${requestId}`
         : guildIdFromPayload;
