@@ -1,0 +1,58 @@
+name: Reproduce ambiguous IPC command retry
+on:
+  push:
+    branches: ['validation/ipc-retry-v310']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f02ad855ee2f37849cd8e6e368f9bb2cd08a8016
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Test timeout after successful command delivery
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import WorkerManager from './dist/src/managers/workerManager.js'
+          async function exercise(type, payload) {
+            const worker = { id: 1, isConnected: () => true }
+            const manager = Object.assign(Object.create(WorkerManager.prototype), {
+              pendingRequests: new Map(), commandRetries: new Map(), commandSockets: new Map(),
+              workerReady: new Set([1]), maxRetries: 1, isDestroying: false,
+              getBestWorker: () => worker
+            })
+            const deliveries = []
+            manager._sendWorkerCommand = (_worker, _type, requestId) => {
+              deliveries.push(requestId)
+              // The operation is accepted, but the first response is lost.
+              if (deliveries.length > 1) setTimeout(() => manager._handleCommandResponse(requestId, { ok: true }), 1)
+              return true
+            }
+            let outcome
+            try { await manager.execute(worker, type, payload, { timeoutMs: 20 }); outcome = 'resolved' }
+            catch { outcome = 'rejected' }
+            manager._cancelCommandRequests()
+            return { type, deliveries, outcome }
+          }
+          const results = await Promise.all([
+            exercise('playerCommand', { guildId: 'test', command: 'play' }),
+            exercise('createPlayer', { guildId: 'test' }),
+            exercise('destroyPlayer', { guildId: 'test' }),
+            exercise('restorePlayer', { snapshot: { guildId: 'test' } }),
+            exercise('getPlayerHandoffState', { guildId: 'test' })
+          ])
+          console.log(JSON.stringify(results))
+          for (const r of results) {
+            const read = r.type === 'getPlayerHandoffState'
+            assert.equal(r.deliveries.length, read ? 2 : 1, r.type + ': delivery count')
+            assert.equal(r.outcome, read ? 'resolved' : 'rejected', r.type)
+          }
+          NODE
