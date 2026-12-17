@@ -1,0 +1,72 @@
+name: Reproduce stale failover acknowledgement
+on:
+  push:
+    branches: ['validation/worker-handoff-race-v310']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  reproduce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: upstream
+            ref: c06d7ebbba203f8a6ca43076e0f9e93baf71bbfb
+          - name: integrated-core
+            ref: 90f9bccd4200de5d9f41e6deb7d089002fcc8fe8
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Run isolated deferred-acknowledgement regression
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.ref }}"
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { setImmediate as settle } from 'node:timers/promises'
+          import { WorkerFailoverCoordinator } from './dist/src/managers/workerFailover.js'
+          const results = []
+          for (const mode of ['removed', 'reassigned']) {
+            const assigned = []
+            let release
+            const pending = new Promise(resolve => { release = resolve })
+            let restores = 0
+            const c = new WorkerFailoverCoordinator({
+              getLiveWorkerIds: () => [2, 3],
+              getBestTargetWorkerId: () => 2,
+              isWorkerHealthyForHandback: () => true,
+              assignGuild: (key, worker) => assigned.push({ key, worker }),
+              unassignGuild: () => {},
+              executeOnWorker: (_worker, command) => {
+                if (command === 'restorePlayer') { restores++; return pending }
+                return Promise.resolve({})
+              },
+              onUnrecoverablePlayers: () => {}
+            })
+            const state = { sessionId: 'synthetic-session', guildId: 'synthetic-guild',
+              capturedAt: Date.now(), isPaused: true, position: 0,
+              voice: { endpoint: 'synthetic', token: 'test', sessionId: 'test' } }
+            const key = state.sessionId + ':' + state.guildId
+            c.updateState(1, state)
+            c.scheduleFailover(1, [key])
+            assert.equal(restores, 1, 'restore must be pending before the state change')
+            if (mode === 'removed') c.removeState(key)
+            else c.updateState(3, { ...state, position: 500 })
+            release({ restored: true })
+            await settle()
+            results.push({ mode, staleAssignments: assigned })
+            c.destroy()
+          }
+          console.log(JSON.stringify(results))
+          assert.ok(results.every(x => x.staleAssignments.length === 0),
+            'stale restore acknowledgement must not reassign deleted or reassigned players')
+          NODE
