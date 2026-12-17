@@ -1,0 +1,69 @@
+name: Validate ambiguous IPC command retry
+on:
+  push:
+    branches: ['validation/ipc-mutation-candidate-v310']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0b90e1f0b9da8a31b7d30d2c757e960aa662da4b
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@v2
+      - run: HUSKY=0 bun install
+      - run: bun run type-check
+      - run: bun run build
+      - name: Show compiler output
+        run: git diff -- dist/
+      - name: Test timeout after successful command delivery
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import WorkerManager from './dist/src/managers/workerManager.js'
+          async function exercise(type, payload, mode = 'lost-ack') {
+            const worker = { id: 1, isConnected: () => true }
+            const manager = Object.assign(Object.create(WorkerManager.prototype), {
+              pendingRequests: new Map(), commandRetries: new Map(), commandSockets: new Map(),
+              workerReady: new Set([1]), maxRetries: 1, isDestroying: false,
+              getBestWorker: () => worker
+            })
+            const deliveries = []
+            manager._sendWorkerCommand = (_worker, _type, requestId) => {
+              if (mode === 'no-transport' && !manager.attempted) { manager.attempted = true; return false }
+              deliveries.push(requestId)
+              if (mode === 'send-throws') throw new Error('ambiguous send error')
+              // The operation is accepted, but the first response is lost.
+              if (deliveries.length > 1 || mode === 'no-transport') setTimeout(() => manager._handleCommandResponse(requestId, { ok: true }), 1)
+              return true
+            }
+            let outcome
+            try { await manager.execute(worker, type, payload, { timeoutMs: 20 }); outcome = 'resolved' }
+            catch { outcome = 'rejected' }
+            manager._cancelCommandRequests()
+            return { type, mode, deliveries, outcome }
+          }
+          const results = await Promise.all([
+            exercise('playerCommand', { guildId: 'test', command: 'play' }),
+            exercise('createPlayer', { guildId: 'test' }),
+            exercise('destroyPlayer', { guildId: 'test' }),
+            exercise('restorePlayer', { snapshot: { guildId: 'test' } }),
+            exercise('getPlayerHandoffState', { guildId: 'test' }),
+            exercise('playerCommand', { guildId: 'test', command: 'play' }, 'no-transport'),
+            exercise('playerCommand', { guildId: 'test', command: 'play' }, 'send-throws')
+          ])
+          console.log(JSON.stringify(results))
+          for (const r of results) {
+            const read = r.type === 'getPlayerHandoffState'
+            const preSend = r.mode === 'no-transport'
+            assert.equal(r.deliveries.length, read ? 2 : 1, r.type + ': delivery count')
+            assert.equal(r.outcome, read || preSend ? 'resolved' : 'rejected', r.type)
+          }
+          NODE
