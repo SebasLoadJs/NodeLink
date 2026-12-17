@@ -58,6 +58,8 @@ export interface VolumeTransformerOptions extends TransformOptions {
   reuseInputBuffer?: boolean
   /** Noise gate threshold in LUFS. */
   gateThresholdLUFS?: number
+  /** Target loudness for the optional normalizer. */
+  targetLoudnessLufs?: number
   /** Stream type (e.g., 's16le'). */
   type?: string
 }

@@ -4,6 +4,7 @@ import {
   type AudioProcessingTelemetrySnapshot
 } from './audioContract.ts'
 import { float32PcmToInt16Pcm, int16PcmToFloat32Pcm } from './float32Pcm.ts'
+import { type ProtectedProcessingOptions, protectedProcessingOptions } from './protectedProcessingOptions.ts'
 import { TruePeakLookaheadLimiter } from './TruePeakLookaheadLimiter.ts'
 
 const F32_STEREO_FRAME_BYTES = 8
@@ -39,20 +40,21 @@ export class ProtectedLimiterOutput extends Transform {
   private readonly requestedGain: () => number
   private destroyedOutput = false
 
-  constructor(requestedGain: () => number) {
+  constructor(requestedGain: () => number, options?: ProtectedProcessingOptions) {
     super({ writableHighWaterMark: 3840 * 2, readableHighWaterMark: 3840 })
     this.requestedGain = requestedGain
-    // A -2.5 dBTP input ceiling uses the worst +1.3 dB post-Opus rise observed
+    const settings = protectedProcessingOptions(options)
+    // The default -2.4 dBTP input ceiling uses the worst +1.3 dB post-Opus rise observed
     // in the local synthetic/captured samples plus 0.2 dB reserve. This is an
     // empirical operating point, not a universal ceiling guarantee.
     this.limiter = new TruePeakLookaheadLimiter({
       sampleRate: 48000,
       channels: 2,
       oversampling: 4,
-      lookaheadMs: 5,
+      lookaheadMs: settings.lookaheadMs,
       attackMs: 2,
-      releaseMs: 80,
-      ceilingDbTP: -2.4
+      releaseMs: settings.releaseMs,
+      ceilingDbTP: settings.ceilingDbTP
     })
   }
 

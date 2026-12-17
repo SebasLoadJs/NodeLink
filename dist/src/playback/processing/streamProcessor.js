@@ -13,6 +13,7 @@ import { FlowController } from './FlowController.js';
 import { FiltersManager } from './filtersManager.js';
 import { canPassthroughWebmOpus, OpusPassthroughTransform } from './OpusPassthrough.js';
 import { VolumeTransformer } from './VolumeTransformer.js';
+import { protectedProcessingOptions } from './protectedProcessingOptions.js';
 import { CrossfadeController } from './CrossfadeController.js';
 import { SilenceDetector } from './SilenceDetector.js';
 import { AudioVisualization } from './AudioVisualization.js';
@@ -2198,7 +2199,10 @@ class StreamAudioResource extends BaseAudioResource {
             lookaheadMs: processingMode === 'protected'
                 ? 0
                 : nodelink.options.playback.audio?.lookaheadMs,
-            gateThresholdLUFS: nodelink.options.playback.audio?.gateThresholdLUFS
+            gateThresholdLUFS: nodelink.options.playback.audio?.gateThresholdLUFS,
+            targetLoudnessLufs: processingMode === 'protected'
+                ? protectedProcessingOptions(nodelink.options.playback.audio?.protected).targetLoudnessLufs
+                : undefined
         });
         const silenceDetector = enableCrossfade || nodelink.options.playback.audio?.automix?.enabled
             ? new SilenceDetector({
@@ -2275,7 +2279,7 @@ class StreamAudioResource extends BaseAudioResource {
             }
         }
         if (processingMode === 'protected') {
-            protectedOutput = new ProtectedLimiterOutput(() => volumeTransformer.getRequestedVolume());
+            protectedOutput = new ProtectedLimiterOutput(() => volumeTransformer.getRequestedVolume(), nodelink.options.playback.audio?.protected);
             this.protectedLimiterOutput = protectedOutput;
             streams.push(protectedOutput);
         }

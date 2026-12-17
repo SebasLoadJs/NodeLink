@@ -356,6 +356,7 @@ export interface NodeLinkOptions {
     processingMode?: AudioProcessingMode
     visualization?: boolean
     musicAnalysis?: boolean
+    protected?: import('../../playback/processing/protectedProcessingOptions.ts').ProtectedProcessingOptions
     encryption?: string | null
     fading?: FadingConfig
     loudnessNormalizer?: boolean
@@ -559,6 +560,7 @@ export interface PlayPayload {
  */
 export interface PlayerStateJSON {
   musicAnalysis?: import('../../playback/processing/MusicAnalysis.ts').MusicAnalysisSnapshot
+  audioProcessing?: import('../../playback/processing/audioContract.ts').AudioProcessingTelemetrySnapshot
   visualization?: import('../../playback/processing/AudioVisualization.ts').AudioVisualizationSnapshot
   guildId: string
   track: PlayerTrack | null

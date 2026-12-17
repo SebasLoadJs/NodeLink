@@ -3169,9 +3169,14 @@ export class Player {
         const musicAnalysis = this.track && !this.isPaused
             ? this._getAudioStream()?.getMusicAnalysis?.()
             : null;
+        const audioProcessing = this.track &&
+            this.nodelink.options.playback.audio?.protected?.telemetry === true
+            ? this._getAudioStream()?.getAudioProcessingTelemetry?.()
+            : null;
         return {
             ...(visualization ? { visualization } : {}),
             ...(musicAnalysis ? { musicAnalysis } : {}),
+            ...(audioProcessing ? { audioProcessing } : {}),
             guildId: this.guildId,
             track: this.track,
             volume: this.volumePercent,

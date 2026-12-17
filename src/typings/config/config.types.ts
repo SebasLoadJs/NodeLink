@@ -1470,6 +1470,7 @@ export interface NodelinkConfig {
       visualization?: boolean
       /** Optional bounded output music analysis. */
       musicAnalysis?: boolean
+      protected?: import('../../playback/processing/protectedProcessingOptions.ts').ProtectedProcessingOptions
       quality: string
       encryption: string
       resamplingQuality: string
