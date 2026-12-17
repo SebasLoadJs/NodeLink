@@ -102,7 +102,7 @@ const HIBERNATION_TIMEOUT = config.cluster?.hibernation?.timeoutMs || 20 * 60 * 
 const logging = config.logging;
 initLogger({ logging });
 const players = new Map();
-const restorationIds = new WeakMap();
+const playerInstanceIds = new WeakMap();
 const guildQueues = new Map();
 const activeStreams = new Map();
 const streamLifecycle = {
@@ -1644,6 +1644,7 @@ async function processQueue(queueKey) {
                     guildId,
                     audioProcessingMode
                 });
+                playerInstanceIds.set(player, crypto.randomUUID());
                 players.set(playerKey, player);
                 if (voice)
                     player.updateVoice(voice);
@@ -1651,10 +1652,12 @@ async function processQueue(queueKey) {
                 break;
             }
             case 'destroyPlayer': {
-                const { sessionId, guildId, silent, restorationId } = (payload ?? {});
+                const { sessionId, guildId, silent, restorationId, instanceId } = (payload ?? {});
                 const playerKey = `${sessionId}:${guildId}`;
                 const player = players.get(playerKey);
-                if (player && (restorationId === undefined || restorationIds.get(player) === restorationId)) {
+                if (player &&
+                    (restorationId === undefined || playerInstanceIds.get(player) === restorationId) &&
+                    (instanceId === undefined || playerInstanceIds.get(player) === instanceId)) {
                     player.destroy(false);
                     players.delete(playerKey);
                     if (process.connected && !silent) {
@@ -1692,7 +1695,7 @@ async function processQueue(queueKey) {
                 const PlayerClass = await getPlayerClass();
                 const existing = players.get(playerKey);
                 if (restorationId !== undefined && existing) {
-                    result = { restored: restorationIds.get(existing) === restorationId && !existing._isRestoring };
+                    result = { restored: playerInstanceIds.get(existing) === restorationId && !existing._isRestoring };
                     break;
                 }
                 const player = new PlayerClass({
@@ -1701,8 +1704,7 @@ async function processQueue(queueKey) {
                     guildId
                 });
                 player._isRestoring = true;
-                if (restorationId !== undefined)
-                    restorationIds.set(player, restorationId);
+                playerInstanceIds.set(player, restorationId ?? crypto.randomUUID());
                 players.set(playerKey, player);
                 try {
                     if (voice)
@@ -1735,6 +1737,7 @@ async function processQueue(queueKey) {
                 if (player) {
                     result = {
                         found: true,
+                        instanceId: playerInstanceIds.get(player),
                         snapshot: player.exportHandoffState()
                     };
                 }

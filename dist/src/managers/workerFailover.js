@@ -203,16 +203,38 @@ export class WorkerFailoverCoordinator {
             const donorWorkerId = current.workerId;
             const { sessionId, guildId } = current.state;
             this.handbackPlayers.add(record.playerKey);
+            const restorationId = randomUUID();
+            const isCurrent = () => !this.destroyed &&
+                this.records.get(record.playerKey) === current &&
+                current.displaced &&
+                (!this.hooks.getAssignedWorkerId ||
+                    this.hooks.getAssignedWorkerId(record.playerKey) === donorWorkerId) &&
+                this.hooks.isWorkerHealthyForHandback(targetWorkerId);
+            let restorationRequested = false;
+            let committed = false;
+            const rollback = async () => {
+                try {
+                    await this.hooks.executeOnWorker(targetWorkerId, 'destroyPlayer', {
+                        sessionId,
+                        guildId,
+                        silent: true,
+                        restorationId
+                    });
+                }
+                catch (error) {
+                    logger('warn', 'Cluster', 'Failed to discard provisional handback', error);
+                }
+            };
             try {
                 const liveRes = await this.hooks.executeOnWorker(donorWorkerId, 'getPlayerHandoffState', { sessionId, guildId });
-                if (this.destroyed || !liveRes?.found || !liveRes.snapshot)
+                if (!isCurrent() || !liveRes?.found || !liveRes.snapshot || !liveRes.instanceId)
                     return;
-                const latest = this.records.get(record.playerKey);
-                if (!latest?.displaced || latest.workerId !== donorWorkerId ||
-                    !this.hooks.isWorkerHealthyForHandback(targetWorkerId))
-                    return;
-                const restoreRes = await this.hooks.executeOnWorker(targetWorkerId, 'restorePlayer', { snapshot: liveRes.snapshot });
-                if (this.destroyed || !restoreRes?.restored)
+                restorationRequested = true;
+                const restoreRes = await this.hooks.executeOnWorker(targetWorkerId, 'restorePlayer', {
+                    snapshot: liveRes.snapshot,
+                    restorationId
+                });
+                if (!isCurrent() || !restoreRes?.restored)
                     return;
                 this.hooks.unassignGuild(current.playerKey);
                 this.hooks.assignGuild(current.playerKey, targetWorkerId);
@@ -222,16 +244,20 @@ export class WorkerFailoverCoordinator {
                     displaced: false,
                     state: liveRes.snapshot
                 });
+                committed = true;
                 await this.hooks.executeOnWorker(donorWorkerId, 'destroyPlayer', {
                     sessionId,
                     guildId,
-                    silent: true
+                    silent: true,
+                    instanceId: liveRes.instanceId
                 });
             }
             catch (err) {
                 logger('warn', 'Cluster', `Handback skipped for ${current.playerKey} (${donorWorkerId} -> ${targetWorkerId}): ${err instanceof Error ? err.message : String(err)}`);
             }
             finally {
+                if (restorationRequested && !committed)
+                    await rollback();
                 this.handbackPlayers.delete(record.playerKey);
             }
         })).finally(() => {
