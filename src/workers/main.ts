@@ -190,7 +190,7 @@ const logging = config.logging as LoggingConfig
 initLogger({ logging })
 
 const players = new Map<string, WorkerPlayer>()
-const restorationIds = new WeakMap<WorkerPlayer, string>()
+const playerInstanceIds = new WeakMap<WorkerPlayer, string>()
 const guildQueues = new Map<string, GuildQueueEntry>()
 const activeStreams = new Map<string, ActiveStreamEntry>()
 const streamLifecycle = {
@@ -2232,6 +2232,7 @@ async function processQueue(queueKey: string): Promise<void> {
           guildId,
           audioProcessingMode
         }) as unknown as WorkerPlayer
+        playerInstanceIds.set(player, crypto.randomUUID())
         players.set(playerKey, player)
 
         if (voice) player.updateVoice(voice)
@@ -2241,16 +2242,19 @@ async function processQueue(queueKey: string): Promise<void> {
       }
 
       case 'destroyPlayer': {
-        const { sessionId, guildId, silent, restorationId } = (payload ?? {}) as {
+        const { sessionId, guildId, silent, restorationId, instanceId } = (payload ?? {}) as {
           sessionId: string
           guildId: string
           silent?: boolean
           restorationId?: string
+          instanceId?: string
         }
         const playerKey = `${sessionId}:${guildId}`
         const player = players.get(playerKey)
 
-        if (player && (restorationId === undefined || restorationIds.get(player) === restorationId)) {
+        if (player &&
+          (restorationId === undefined || playerInstanceIds.get(player) === restorationId) &&
+          (instanceId === undefined || playerInstanceIds.get(player) === instanceId)) {
           player.destroy(false)
           players.delete(playerKey)
 
@@ -2316,7 +2320,7 @@ async function processQueue(queueKey: string): Promise<void> {
         const PlayerClass = await getPlayerClass()
         const existing = players.get(playerKey)
         if (restorationId !== undefined && existing) {
-          result = { restored: restorationIds.get(existing) === restorationId && !existing._isRestoring }
+          result = { restored: playerInstanceIds.get(existing) === restorationId && !existing._isRestoring }
           break
         }
         const player = new PlayerClass({
@@ -2325,7 +2329,7 @@ async function processQueue(queueKey: string): Promise<void> {
           guildId
         }) as unknown as WorkerPlayer
         player._isRestoring = true
-        if (restorationId !== undefined) restorationIds.set(player, restorationId)
+        playerInstanceIds.set(player, restorationId ?? crypto.randomUUID())
         players.set(playerKey, player)
 
         try {
@@ -2360,6 +2364,7 @@ async function processQueue(queueKey: string): Promise<void> {
         if (player) {
           result = {
             found: true,
+            instanceId: playerInstanceIds.get(player),
             snapshot: player.exportHandoffState()
           }
         } else {
