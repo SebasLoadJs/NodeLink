@@ -2130,6 +2130,9 @@ export default class WorkerManager {
       return
     }
     const ownsPlayerState = PLAYER_STATE_COMMANDS.has(type)
+    const mutatesPlayerState = ownsPlayerState && type !== 'getPlayerHandoffState'
+    let deliveryAttempted = false
+    const canRetry = () => !mutatesPlayerState || !deliveryAttempted
     const requestId = crypto.randomBytes(16).toString('hex')
     const timeoutMs =
       typeof timeoutOverride === 'number' &&
@@ -2140,6 +2143,12 @@ export default class WorkerManager {
           ? this.fastCommandTimeout
           : this.commandTimeout
     const startTime = Date.now()
+    const send = () => {
+      deliveryAttempted = true
+      const sent = this._sendWorkerCommand(worker, type, requestId, payload)
+      if (!sent) deliveryAttempted = false
+      return sent
+    }
 
     const timeout = setTimeout(() => {
       this.pendingRequests.delete(requestId)
@@ -2150,6 +2159,7 @@ export default class WorkerManager {
       }
 
       if (
+        canRetry() &&
         retryCount < this.maxRetries &&
         (worker.isConnected() || this.commandSockets.has(worker.id))
       ) {
@@ -2182,7 +2192,11 @@ export default class WorkerManager {
         }, 500, reject)
       } else {
         reject(
-          new Error(`Worker command timeout after ${retryCount + 1} attempts`)
+          new Error(
+            canRetry()
+              ? `Worker command timeout after ${retryCount + 1} attempts`
+              : `Worker command '${type}' timed out after delivery attempt; execution outcome unknown`
+          )
         )
       }
     }, timeoutMs)
@@ -2269,10 +2283,16 @@ export default class WorkerManager {
               this.workerReady.has(worker.id) &&
               (worker.isConnected() || this.commandSockets.has(worker.id))
             ) {
-              if (!this._sendWorkerCommand(worker, type, requestId, payload)) {
+              try {
+                if (!send()) {
+                  clearTimeout(timeout)
+                  this.pendingRequests.delete(requestId)
+                  reject(new Error('No transport available for worker command'))
+                }
+              } catch (error: unknown) {
                 clearTimeout(timeout)
                 this.pendingRequests.delete(requestId)
-                reject(new Error('No transport available for worker command'))
+                reject(error instanceof Error ? error : new Error(getErrorMessage(error)))
               }
             }
           } else if (attempts > 50) {
@@ -2317,14 +2337,14 @@ export default class WorkerManager {
         return
       }
 
-      if (!this._sendWorkerCommand(worker, type, requestId, payload)) {
+      if (!send()) {
         throw new Error('No transport available for worker command')
       }
     } catch (error: unknown) {
       clearTimeout(timeout)
       this.pendingRequests.delete(requestId)
 
-      if (retryCount < this.maxRetries) {
+      if (canRetry() && retryCount < this.maxRetries) {
         logger(
           'error',
           'Cluster',
