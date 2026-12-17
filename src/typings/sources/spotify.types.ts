@@ -101,6 +101,9 @@ export interface SpotifyTrack {
   album?: {
     images: Array<{ url: string }>
     name: string
+    id?: string
+    release_date?: string | undefined
+    release_date_precision?: string | undefined
   }
   /** Internal URI for local files or specific resolution. */
   uri?: string
@@ -111,6 +114,8 @@ export interface SpotifyTrack {
  * @public
  */
 export interface SpotifyAlbum {
+  release_date?: string
+  release_date_precision?: string
   /** Spotify ID for the album. */
   id: string
   /** Name of the album. */

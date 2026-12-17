@@ -5,6 +5,10 @@ import type {
   SpotifyServerTimeResponse
 } from '../typings/modules/spotifyAuth.types.ts'
 import { http1makeRequest, logger } from '../utils.ts'
+import {
+  isSpotifyAuthRejection,
+  SpotifyAuthError
+} from './spotifyAuthStatus.ts'
 
 /**
  * Built-in encoded TOTP secrets used as primary/fallback bootstrap.
@@ -256,7 +260,7 @@ async function performTokenRequest(
   signal?.throwIfAborted()
 
   if (res.statusCode !== 200 || !res.body) {
-    throw new Error(`Spotify Auth Error: ${res.statusCode}`)
+    throw new SpotifyAuthError(res.statusCode)
   }
 
   return typeof res.body === 'string'
@@ -291,8 +295,9 @@ export async function getLocalToken(
       productType,
       signal
     )
-  } catch {
+  } catch (error) {
     signal?.throwIfAborted()
+    if (isSpotifyAuthRejection(error)) throw error
     await ensureTotpSecrets(signal)
 
     if (!currentTotpSecret) {
