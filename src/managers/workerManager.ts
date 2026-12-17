@@ -489,6 +489,7 @@ export default class WorkerManager {
     this.socketRotateInProgress = false
     this.lastSocketRotateAt = 0
     this.failoverCoordinator = new WorkerFailoverCoordinator({
+      getAssignedWorkerId: (playerKey) => this.guildToWorker.get(playerKey),
       getLiveWorkerIds: () =>
         this.workers
           .filter((w) => w.isConnected() && w.ready)
@@ -1577,15 +1578,16 @@ export default class WorkerManager {
       const snapshots = (message as { snapshots: PlayerHandoffSnapshot[] })
         .snapshots
       for (const snap of snapshots) {
-        this.failoverCoordinator.updateState(worker.id, snap)
+        if (this.guildToWorker.get(`${snap.sessionId}:${snap.guildId}`) === worker.id)
+          this.failoverCoordinator.updateState(worker.id, snap)
       }
     } else if (
       message.type === 'playerHandoffDelete' &&
       typeof (message as { playerKey?: unknown }).playerKey === 'string'
     ) {
-      this.failoverCoordinator.removeState(
-        (message as { playerKey: string }).playerKey
-      )
+      const { playerKey } = message as { playerKey: string }
+      if (this.guildToWorker.get(playerKey) === worker.id)
+        this.failoverCoordinator.removeState(playerKey)
     } else if (message.type === 'ready') {
       worker.ready = true
       this.workerHealth.set(worker.id, Date.now())

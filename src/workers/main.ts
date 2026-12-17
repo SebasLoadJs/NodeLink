@@ -190,6 +190,7 @@ const logging = config.logging as LoggingConfig
 initLogger({ logging })
 
 const players = new Map<string, WorkerPlayer>()
+const restorationIds = new WeakMap<WorkerPlayer, string>()
 const guildQueues = new Map<string, GuildQueueEntry>()
 const activeStreams = new Map<string, ActiveStreamEntry>()
 const streamLifecycle = {
@@ -1822,7 +1823,7 @@ function startTimers(hibernating = false): void {
         }
       }
 
-      if (player && (player.track || player.voice)) {
+      if (player && !player._isRestoring && (player.track || player.voice)) {
         try {
           handoffSnapshots.push(player.exportHandoffState('periodicIpc'))
         } catch {}
@@ -2240,15 +2241,16 @@ async function processQueue(queueKey: string): Promise<void> {
       }
 
       case 'destroyPlayer': {
-        const { sessionId, guildId, silent } = (payload ?? {}) as {
+        const { sessionId, guildId, silent, restorationId } = (payload ?? {}) as {
           sessionId: string
           guildId: string
           silent?: boolean
+          restorationId?: string
         }
         const playerKey = `${sessionId}:${guildId}`
         const player = players.get(playerKey)
 
-        if (player) {
+        if (player && (restorationId === undefined || restorationIds.get(player) === restorationId)) {
           player.destroy(false)
           players.delete(playerKey)
 
@@ -2287,7 +2289,7 @@ async function processQueue(queueKey: string): Promise<void> {
       }
 
       case 'restorePlayer': {
-        const { snapshot } = (payload ?? {}) as Partial<RestorePlayerPayload>
+        const { snapshot, restorationId } = (payload ?? {}) as Partial<RestorePlayerPayload>
         if (!snapshot) {
           result = { restored: false, reason: 'Missing snapshot payload' }
           break
@@ -2312,28 +2314,39 @@ async function processQueue(queueKey: string): Promise<void> {
         )
 
         const PlayerClass = await getPlayerClass()
+        const existing = players.get(playerKey)
+        if (restorationId !== undefined && existing) {
+          result = { restored: restorationIds.get(existing) === restorationId && !existing._isRestoring }
+          break
+        }
         const player = new PlayerClass({
           nodelink: nodelink as unknown as NodeLink,
           session: createWorkerSession(sessionId, guildId, userId),
           guildId
         }) as unknown as WorkerPlayer
         player._isRestoring = true
+        if (restorationId !== undefined) restorationIds.set(player, restorationId)
         players.set(playerKey, player)
 
-        if (voice) player.updateVoice(voice)
-        if (volume) player.volume(volume)
-        if (filters && Object.keys(filters).length > 0)
-          player.setFilters(filters)
+        try {
+          if (voice) player.updateVoice(voice)
+          if (volume) player.volume(volume)
+          if (filters && Object.keys(filters).length > 0)
+            player.setFilters(filters)
 
-        if (track) {
-          await player.play({ ...track, startTime: position })
-          if (isPaused) {
-            player.pause(true)
+          if (track) {
+            await player.play({ ...track, startTime: position })
+            if (isPaused) player.pause(true)
           }
+          player._isRestoring = false
+          result = { restored: true }
+        } catch (error) {
+          if (players.get(playerKey) === player) {
+            players.delete(playerKey)
+            player.destroy(false)
+          }
+          throw error
         }
-
-        player._isRestoring = false
-        result = { restored: true }
         break
       }
 
@@ -2600,9 +2613,11 @@ function enqueueCommand(
   if (!type || !requestId) return
 
   const guildIdFromPayload =
-    payload && typeof payload === 'object' && 'guildId' in payload
-      ? (payload as { guildId?: string }).guildId || 'global'
-      : 'global'
+    type === 'restorePlayer'
+      ? (payload as Partial<RestorePlayerPayload> | undefined)?.snapshot?.guildId || 'global'
+      : payload && typeof payload === 'object' && 'guildId' in payload
+        ? (payload as { guildId?: string }).guildId || 'global'
+        : 'global'
   const queueKey = PARALLEL_COMMANDS.has(type)
     ? `parallel:${requestId}`
     : guildIdFromPayload

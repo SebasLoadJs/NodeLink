@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type {
   PlayerHandoffSnapshot,
   WorkerCommandPayload
@@ -13,6 +14,7 @@ export interface PlayerHandoffRecord {
 
 export interface WorkerFailoverHooks {
   getLiveWorkerIds: () => number[]
+  getAssignedWorkerId?: (playerKey: string) => number | undefined
   getBestTargetWorkerId: (excludeWorkerId?: number) => number | null
   isWorkerHealthyForHandback: (workerId: number) => boolean
   assignGuild: (playerKey: string, workerId: number) => void
@@ -67,6 +69,7 @@ function withAdjustedPosition(
 export class WorkerFailoverCoordinator {
   private readonly records = new Map<string, PlayerHandoffRecord>()
   private readonly failoverTimers = new Set<NodeJS.Timeout>()
+  private readonly failoverPlayers = new Set<string>()
   private readonly handbackTimers = new Map<number, NodeJS.Timeout>()
   private readonly handbackTargets = new Set<number>()
   private readonly handbackPlayers = new Set<string>()
@@ -81,12 +84,11 @@ export class WorkerFailoverCoordinator {
     if (this.destroyed || !state.sessionId || !state.guildId) return
     const playerKey = `${state.sessionId}:${state.guildId}`
     const existing = this.records.get(playerKey)
-    this.records.set(playerKey, {
-      playerKey,
-      workerId,
-      displaced: existing?.workerId === workerId ? existing.displaced : false,
-      state
-    })
+    if (existing?.workerId === workerId) {
+      existing.state = state
+      return
+    }
+    this.records.set(playerKey, { playerKey, workerId, displaced: false, state })
   }
 
   public removeState(playerKey: string): void {
@@ -150,6 +152,14 @@ export class WorkerFailoverCoordinator {
     const batch = queue.slice(offset, offset + FAILOVER_BATCH_SIZE)
     void Promise.all(
       batch.map(async (record) => {
+        const isCurrent = () => {
+          const owner = this.hooks.getAssignedWorkerId?.(record.playerKey)
+          return !this.destroyed &&
+            this.records.get(record.playerKey) === record &&
+            (owner === undefined || owner === deadWorkerId)
+        }
+        if (record.workerId !== deadWorkerId || !isCurrent() ||
+          this.failoverPlayers.has(record.playerKey)) return
         const targetId = this.hooks.getBestTargetWorkerId(deadWorkerId)
         if (targetId === null) {
           this.records.delete(record.playerKey)
@@ -158,13 +168,30 @@ export class WorkerFailoverCoordinator {
         }
 
         const snapshot = withAdjustedPosition(record.state)
+        const restorationId = randomUUID()
+        this.failoverPlayers.add(record.playerKey)
+        const rollback = async () => {
+          try {
+            await this.hooks.executeOnWorker(targetId, 'destroyPlayer', {
+              sessionId: snapshot.sessionId,
+              guildId: snapshot.guildId,
+              silent: true,
+              restorationId
+            })
+          } catch (error) {
+            logger('warn', 'Cluster', 'Failed to discard provisional restoration', error)
+          }
+        }
         try {
           const res = await this.hooks.executeOnWorker<{ restored?: boolean }>(
             targetId,
             'restorePlayer',
-            { snapshot }
+            { snapshot, restorationId }
           )
-          if (this.destroyed) return
+          if (!isCurrent()) {
+            await rollback()
+            return
+          }
           if (!res?.restored) {
             throw new Error('restorePlayer returned restored=false')
           }
@@ -176,7 +203,8 @@ export class WorkerFailoverCoordinator {
             state: snapshot
           })
         } catch (err) {
-          if (this.destroyed) return
+          await rollback()
+          if (!isCurrent()) return
           logger(
             'warn',
             'Cluster',
@@ -186,6 +214,8 @@ export class WorkerFailoverCoordinator {
           )
           this.records.delete(record.playerKey)
           this.hooks.onUnrecoverablePlayers(deadWorkerId, [record.playerKey])
+        } finally {
+          this.failoverPlayers.delete(record.playerKey)
         }
       })
     ).finally(() => {
@@ -326,6 +356,7 @@ export class WorkerFailoverCoordinator {
     this.destroyed = true
     for (const timer of this.failoverTimers) clearTimeout(timer)
     this.failoverTimers.clear()
+    this.failoverPlayers.clear()
     for (const timer of this.handbackTimers.values()) clearTimeout(timer)
     this.handbackTimers.clear()
     this.handbackTargets.clear()
