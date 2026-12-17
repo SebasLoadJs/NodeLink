@@ -180,7 +180,9 @@ export function buildTrackMedia(provider, input) {
     }
     const albumDate = normalizeReleaseDate(input.album?.releaseDate);
     const releaseDate = normalizeReleaseDate(input.releaseDate);
-    const album = input.album ? { ...normalizeEntity(input.album), ...(albumDate ? { releaseDate: albumDate } : {}) } : undefined;
+    const album = input.album
+        ? { ...normalizeEntity(input.album), ...(albumDate ? { releaseDate: albumDate } : {}) }
+        : undefined;
     const motionUrl = mediaUrl(input.motionArtworkUrl);
     const artwork = normalizeMediaImages(input.artwork);
     const channel = input.channel ? normalizeEntity(input.channel) : undefined;

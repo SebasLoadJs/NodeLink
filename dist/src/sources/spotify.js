@@ -1,9 +1,9 @@
 import { SpotifyArtistMediaCache } from '../modules/spotifyArtistMediaCache.js';
 import { getLocalToken } from '../modules/spotifyAuth.js';
 import { isSpotifyAuthRejection } from '../modules/spotifyAuthStatus.js';
+import { fetchCanvas } from '../modules/spotifyCanvas.js';
 import { buildSpotifyArtistMedia, buildSpotifyMedia, normalizeSpotifyDynamicColors, readOfficialSpotifyIsrc, readSpotifyMetadataIsrc, selectSpotifyCanvas, spotifyCanvasSessionState } from '../modules/spotifyMedia.js';
 import { mediaDetails } from '../modules/trackMedia.js';
-import { fetchCanvas } from '../modules/spotifyCanvas.js';
 import { encodeTrack, getBestMatch, http1makeRequest, logger } from '../utils.js';
 /**
  * Base URL for the official Spotify Web API.

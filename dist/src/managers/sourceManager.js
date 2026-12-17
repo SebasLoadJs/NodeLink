@@ -806,7 +806,8 @@ export default class SourcesManager {
         }
         const transportConfig = this.nodelink.options?.cluster?.streamTransport;
         const swm = this.nodelink.sourceWorkerManager;
-        if (!signal && normalizedAdditionalData.__fromSourceWorkerTransport !== true &&
+        if (!signal &&
+            normalizedAdditionalData.__fromSourceWorkerTransport !== true &&
             normalizedAdditionalData.__disableStreamTransport !== true &&
             swm?.hasAvailableWorkers) {
             const route = resolveStreamTransportRoute(transportConfig, {
@@ -903,7 +904,9 @@ export default class SourcesManager {
             }
             signal?.throwIfAborted();
             const acquire = () => instance.loadStream(track, url, protocol, signal ? { ...normalizedAdditionalData, signal } : normalizedAdditionalData);
-            const result = await (signal ? withStreamAcquisitionSignal(signal, acquire) : acquire());
+            const result = (await (signal
+                ? withStreamAcquisitionSignal(signal, acquire)
+                : acquire()));
             if (signal?.aborted) {
                 result.stream?.destroy();
                 signal.throwIfAborted();
