@@ -1478,6 +1478,9 @@ export default class WorkerManager {
             return;
         }
         const ownsPlayerState = PLAYER_STATE_COMMANDS.has(type);
+        const mutatesPlayerState = ownsPlayerState && type !== 'getPlayerHandoffState';
+        let deliveryAttempted = false;
+        const canRetry = () => !mutatesPlayerState || !deliveryAttempted;
         const requestId = crypto.randomBytes(16).toString('hex');
         const timeoutMs = typeof timeoutOverride === 'number' &&
             Number.isFinite(timeoutOverride) &&
@@ -1487,13 +1490,21 @@ export default class WorkerManager {
                 ? this.fastCommandTimeout
                 : this.commandTimeout;
         const startTime = Date.now();
+        const send = () => {
+            deliveryAttempted = true;
+            const sent = this._sendWorkerCommand(worker, type, requestId, payload);
+            if (!sent)
+                deliveryAttempted = false;
+            return sent;
+        };
         const timeout = setTimeout(() => {
             this.pendingRequests.delete(requestId);
             const nodelink = getGlobalNodelink();
             if (nodelink?.statsManager?.incrementCommandTimeout) {
                 nodelink.statsManager.incrementCommandTimeout(type);
             }
-            if (retryCount < this.maxRetries &&
+            if (canRetry() &&
+                retryCount < this.maxRetries &&
                 (worker.isConnected() || this.commandSockets.has(worker.id))) {
                 logger('warn', 'Cluster', `Command timeout (${timeoutMs}ms) for command '${type}' with payload:`, payload, `, retrying... (${retryCount + 1}/${this.maxRetries})`);
                 if (nodelink?.statsManager?.incrementCommandRetry) {
@@ -1507,7 +1518,9 @@ export default class WorkerManager {
                 }, 500, reject);
             }
             else {
-                reject(new Error(`Worker command timeout after ${retryCount + 1} attempts`));
+                reject(new Error(canRetry()
+                    ? `Worker command timeout after ${retryCount + 1} attempts`
+                    : `Worker command '${type}' timed out after delivery attempt; execution outcome unknown`));
             }
         }, timeoutMs);
         this.pendingRequests.set(requestId, {
@@ -1565,10 +1578,17 @@ export default class WorkerManager {
                         clearInterval(checkReady);
                         if (this.workerReady.has(worker.id) &&
                             (worker.isConnected() || this.commandSockets.has(worker.id))) {
-                            if (!this._sendWorkerCommand(worker, type, requestId, payload)) {
+                            try {
+                                if (!send()) {
+                                    clearTimeout(timeout);
+                                    this.pendingRequests.delete(requestId);
+                                    reject(new Error('No transport available for worker command'));
+                                }
+                            }
+                            catch (error) {
                                 clearTimeout(timeout);
                                 this.pendingRequests.delete(requestId);
-                                reject(new Error('No transport available for worker command'));
+                                reject(error instanceof Error ? error : new Error(getErrorMessage(error)));
                             }
                         }
                     }
@@ -1596,14 +1616,14 @@ export default class WorkerManager {
                 }, 100);
                 return;
             }
-            if (!this._sendWorkerCommand(worker, type, requestId, payload)) {
+            if (!send()) {
                 throw new Error('No transport available for worker command');
             }
         }
         catch (error) {
             clearTimeout(timeout);
             this.pendingRequests.delete(requestId);
-            if (retryCount < this.maxRetries) {
+            if (canRetry() && retryCount < this.maxRetries) {
                 logger('error', 'Cluster', `Send error: ${getErrorMessage(error)}, retrying...`);
                 const nodelink = getGlobalNodelink();
                 if (nodelink?.statsManager?.incrementCommandRetry) {
