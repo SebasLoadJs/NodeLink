@@ -1468,6 +1468,8 @@ export interface NodelinkConfig {
       processingMode?: AudioProcessingMode
       /** Optional bounded PCM visualization snapshots. */
       visualization?: boolean
+      /** Optional bounded output music analysis. */
+      musicAnalysis?: boolean
       quality: string
       encryption: string
       resamplingQuality: string

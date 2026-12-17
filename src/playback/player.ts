@@ -4566,8 +4566,13 @@ export class Player {
       this.track && !this.isPaused
         ? this._getAudioStream()?.getAudioVisualization?.()
         : null
+    const musicAnalysis =
+      this.track && !this.isPaused
+        ? this._getAudioStream()?.getMusicAnalysis?.()
+        : null
     return {
       ...(visualization ? { visualization } : {}),
+      ...(musicAnalysis ? { musicAnalysis } : {}),
       guildId: this.guildId,
       track: this.track,
       volume: this.volumePercent,

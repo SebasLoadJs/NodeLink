@@ -146,6 +146,9 @@ export interface AudioResource {
   checkScratchEffectCompleted?(): boolean
   getEffectiveRate?: () => number
   getRMS?: () => number
+  getMusicAnalysis?: () =>
+    | import('../../playback/processing/MusicAnalysis.ts').MusicAnalysisSnapshot
+    | null
   getAudioVisualization?: () =>
     | import('../../playback/processing/AudioVisualization.ts').AudioVisualizationSnapshot
     | null
@@ -352,6 +355,7 @@ export interface NodeLinkOptions {
   audio?: {
     processingMode?: AudioProcessingMode
     visualization?: boolean
+    musicAnalysis?: boolean
     encryption?: string | null
     fading?: FadingConfig
     loudnessNormalizer?: boolean
@@ -554,6 +558,7 @@ export interface PlayPayload {
  * JSON-safe representation of a player used in gateway events.
  */
 export interface PlayerStateJSON {
+  musicAnalysis?: import('../../playback/processing/MusicAnalysis.ts').MusicAnalysisSnapshot
   visualization?: import('../../playback/processing/AudioVisualization.ts').AudioVisualizationSnapshot
   guildId: string
   track: PlayerTrack | null

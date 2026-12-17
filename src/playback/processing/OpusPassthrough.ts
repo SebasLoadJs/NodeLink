@@ -74,7 +74,7 @@ export function canPassthroughWebmOpus(
     return false
 
   const audio = ctx.nodelink.options.playback.audio
-  if (audio?.visualization === true || audio?.automix?.enabled) return false
+  if (audio?.visualization === true || audio?.musicAnalysis === true || audio?.automix?.enabled) return false
   if (ctx.nodelink.extensions?.audioInterceptors?.length) return false
   if (ctx.audioMixer?.enabled !== false && ctx.audioMixer?.hasActiveLayers())
     return false

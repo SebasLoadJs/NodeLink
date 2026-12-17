@@ -65,6 +65,7 @@ import {
 } from './CrossfadeController.ts'
 import { SilenceDetector } from './SilenceDetector.ts'
 import { AudioVisualization } from './AudioVisualization.ts'
+import { MusicAnalysis } from './MusicAnalysis.ts'
 import {
   assertAudioCapabilities,
   resolveAudioProcessingMode,
@@ -777,6 +778,9 @@ class BaseAudioResource {
         checkScratchEffectCompleted?: () => boolean
         getEffectiveRate?: () => number
         getRMS?: () => number
+        getMusicAnalysis?: () =>
+          | import('./MusicAnalysis.ts').MusicAnalysisSnapshot
+          | null
         getAudioVisualization?: () =>
           | import('./AudioVisualization.ts').AudioVisualizationSnapshot
           | null
@@ -807,6 +811,7 @@ class BaseAudioResource {
     voiceStream.getEffectiveRate ??= () => this.getEffectiveRate()
     voiceStream.getRMS ??= () => this.getRMS()
     voiceStream.getAudioVisualization ??= () => this.getAudioVisualization()
+    voiceStream.getMusicAnalysis ??= () => this.getMusicAnalysis()
     voiceStream.isSilent ??= () => this.isSilent()
     voiceStream.setFadeVolume ??= (volume: number) => this.setFadeVolume(volume)
     voiceStream.fadeTo ??= (
@@ -920,6 +925,11 @@ class BaseAudioResource {
 
   getEffectiveRate(): number {
     return 1.0
+  }
+
+  getMusicAnalysis(): import('./MusicAnalysis.ts').MusicAnalysisSnapshot | null {
+    const observer = this.pipes?.find((pipe) => pipe instanceof MusicAnalysis)
+    return observer instanceof MusicAnalysis ? observer.snapshot() : null
   }
 
   getAudioVisualization():
@@ -2963,6 +2973,14 @@ class StreamAudioResource extends BaseAudioResource {
     if (protectedOutput) this.pipes?.push(protectedOutput)
     if (nodelink.options.playback.audio?.visualization === true) {
       const observer = new AudioVisualization()
+      streams.push(observer)
+      this.pipes?.push(observer)
+    }
+    if (nodelink.options.playback.audio?.musicAnalysis === true) {
+      const observer = new MusicAnalysis()
+      observer.once('analysisFailure', (error: unknown) => {
+        logger('warn', 'MusicAnalysis', 'Output analysis disabled for this resource', error)
+      })
       streams.push(observer)
       this.pipes?.push(observer)
     }
