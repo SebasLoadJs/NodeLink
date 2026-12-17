@@ -17,6 +17,7 @@ import { resolveStreamTransportRoute } from '../playback/streamTransportRouter.j
 import { SourceLifecycle } from './sourceLifecycle.js';
 import { getBestMatch, logger } from '../utils.js';
 import { normalizePlaylistResult } from '../utils/playlistNormalizer.js';
+import { withStreamAcquisitionSignal } from '../utils/streamAcquisitionSignal.js';
 /**
  * Central manager for audio source providers.
  * Handles source discovery, dynamic loading, and request routing based on URL patterns or aliases.
@@ -790,7 +791,8 @@ export default class SourcesManager {
      * @returns A promise resolving to the stream result.
      * @public
      */
-    async getTrackStream(track, url, protocol, additionalData) {
+    async getTrackStream(track, url, protocol, additionalData, signal) {
+        signal?.throwIfAborted();
         const normalizedAdditionalData = {
             ...(additionalData ?? {})
         };
@@ -804,7 +806,7 @@ export default class SourcesManager {
         }
         const transportConfig = this.nodelink.options?.cluster?.streamTransport;
         const swm = this.nodelink.sourceWorkerManager;
-        if (normalizedAdditionalData.__fromSourceWorkerTransport !== true &&
+        if (!signal && normalizedAdditionalData.__fromSourceWorkerTransport !== true &&
             normalizedAdditionalData.__disableStreamTransport !== true &&
             swm?.hasAvailableWorkers) {
             const route = resolveStreamTransportRoute(transportConfig, {
@@ -899,7 +901,14 @@ export default class SourcesManager {
             if (!instance?.loadStream) {
                 throw new Error(`Source ${track.sourceName} not found or does not support loadStream`);
             }
-            return (await instance.loadStream(track, url, protocol, normalizedAdditionalData));
+            signal?.throwIfAborted();
+            const acquire = () => instance.loadStream(track, url, protocol, signal ? { ...normalizedAdditionalData, signal } : normalizedAdditionalData);
+            const result = await (signal ? withStreamAcquisitionSignal(signal, acquire) : acquire());
+            if (signal?.aborted) {
+                result.stream?.destroy();
+                signal.throwIfAborted();
+            }
+            return result;
         }, true);
     }
     /**

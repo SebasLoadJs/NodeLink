@@ -14,6 +14,7 @@ import zlib from 'node:zlib';
 import packageJson from '../package.json' with { type: 'json' };
 import { DEFAULT_MAX_REDIRECTS, DISCORD_ID_REGEX, REDIRECT_STATUS_CODES, SEMVER_PATTERN } from './constants.js';
 import { defaultSanitizer, LogSanitizer } from './utils/sanitizer.js';
+import { streamAcquisitionSignal } from './utils/streamAcquisitionSignal.js';
 /**
  * Reference to the runtime NodeLink instance stored on the global object.
  *
@@ -1756,6 +1757,7 @@ async function _internalHttp1Request(urlString, options = {}) {
  * @public
  */
 async function http1makeRequest(urlString, options = {}) {
+    options = { ...options, signal: streamAcquisitionSignal(options.signal) };
     const { maxRetries = 3, proxy, signal } = options;
     let attempt = 0;
     while (true) {
@@ -1837,6 +1839,7 @@ async function http1makeRequest(urlString, options = {}) {
  * @public
  */
 async function makeRequest(urlString, options = {}, nodelink) {
+    options = { ...options, signal: streamAcquisitionSignal(options.signal) };
     const { method = 'GET', headers: customHeaders = {}, body, timeout = Math.max(1, options?.timeout ?? 30000), streamOnly = false, signal, disableBodyCompression = false, maxRedirects = DEFAULT_MAX_REDIRECTS, maxResponseBodyBytes = DEFAULT_MAX_RESPONSE_BODY_BYTES, _redirectsFollowed = 0 } = options;
     signal?.throwIfAborted();
     const finalNodeLink = nodelink || runtime.nodelink;

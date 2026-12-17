@@ -54,6 +54,7 @@ import {
 } from './processing/AutoMixRegistry.ts'
 import type { AudioProcessingMode } from './processing/audioContract.ts'
 import { resolveAudioProcessingMode } from './processing/audioContract.ts'
+import { autoMixTrackKey, safeAutoMixEnd } from './processing/autoMixSafety.ts'
 import { DuckingController } from './processing/DuckingController.ts'
 import { TransitionProfileCache } from './processing/MusicalAnalyzer.ts'
 
@@ -134,6 +135,7 @@ export class Player {
   private nextStreamInfo: StreamInfo = null
   private nextResourceIsCrossfade = false
   private _crossfadeToken = 0
+  private _outroAnalysisController: AbortController | null = null
   private _preloadGeneration = 0
   private _crossfadeTimer: NodeJS.Timeout | null = null
   private _crossfadePrepareTimer: NodeJS.Timeout | null = null
@@ -878,6 +880,7 @@ export class Player {
 
         this._emitTrackEnd(EndReasons.GAPLESS)
 
+        this._cancelOutroAnalysis()
         this.track = nextTrack
         this._isRecovering = false
         this._isSeeking = false
@@ -1455,11 +1458,13 @@ export class Player {
     isBackgroundAnalysis = false,
     signal?: AbortSignal
   ): Promise<{ stream: AudioResource } | { exception: { message: string } }> {
-    if (this.nodelink.options?.playback.mix?.enabled !== false) {
+    signal?.throwIfAborted()
+    if (!isBackgroundAnalysis && this.nodelink.options?.playback.mix?.enabled !== false) {
       await this._ensureAudioMixer()
     }
 
     await getStreamProcessor()
+    signal?.throwIfAborted()
     const audioResourceFactory = createAudioResource
     if (!audioResourceFactory) {
       return { exception: { message: 'Stream processor not initialized' } }
@@ -1530,7 +1535,8 @@ export class Player {
       track,
       resolvedUrlData.url as string,
       resolvedUrlData.protocol as string,
-      additionalData
+      additionalData,
+      isBackgroundAnalysis ? signal : undefined
     )
     if (signal?.aborted) {
       fetched.stream?.destroy()
@@ -2411,6 +2417,7 @@ export class Player {
         /* INFO: New tracks start with their own operation state; stale callbacks no longer reset these flags. */
         this._isRecovering = false
         this._isSeeking = false
+        this._cancelOutroAnalysis()
         this.track = {
           encoded,
           info,
@@ -2643,14 +2650,23 @@ export class Player {
                 remainingMs,
                 priority: 'IMMINENT_TRANSITION',
                 triggerSource: `player:${this.guildId}:seekImminent`,
-                fetchResource: (info, uData, wStart, returnPcm) =>
+                signal: this._outroAnalysisSignal(),
+                fetchResource: (
+                  info,
+                  uData,
+                  wStart,
+                  returnPcm,
+                  _background,
+                  signal
+                ) =>
                   this._fetchResource(
                     info,
                     uData,
                     wStart,
                     returnPcm,
                     false,
-                    true
+                    true,
+                    signal
                   )
               })
               .catch(() => {})
@@ -3193,6 +3209,7 @@ export class Player {
 
       this._preloadGeneration += 1
       this._cancelPlaybackOpening()
+      this._cancelOutroAnalysis()
       if (this.nextResource || this.nextResourceIsCrossfade) {
         this._discardNextTrack()
       }
@@ -3282,6 +3299,7 @@ export class Player {
         !!audioStream?.prepareCrossfade
 
       if (shouldCrossfade) {
+        this._cancelOutroAnalysis()
         this._crossfadeToken += 1
         this.nextTrack = payload
         this.nextResourceIsCrossfade = true
@@ -3344,17 +3362,12 @@ export class Player {
     if (this.destroying) return false
 
     this._preloadGeneration += 1
-    if (this.nextTrack?.info.identifier) {
-      AutoMixRegistry.getInstance().cancelTrackAnalysis(
-        this.nextTrack.info.identifier
-      )
-    }
-
     this._discardNextTrack()
     return true
   }
 
   private _discardNextTrack(): void {
+    this._cancelOutroAnalysis()
     if (this.nextResourceIsCrossfade) {
       this._crossfadeToken += 1
       this._clearCrossfadeTimer()
@@ -3403,6 +3416,7 @@ export class Player {
         this.nextResourceIsCrossfade &&
         !audioStream?.getCrossfadeState?.().active
       ) {
+        this._cancelOutroAnalysis()
         this._crossfadeToken += 1
         audioStream?.clearCrossfade?.()
         this.nextResource?.destroy()
@@ -3957,6 +3971,7 @@ export class Player {
     )
     if (this.destroying) return
     this.destroying = true
+    this._cancelOutroAnalysis()
     this._voiceAttempt = null
     this._cancelPlaybackOpening()
     if (this.connection) {
@@ -5074,6 +5089,16 @@ export class Player {
     }
   }
 
+  private _outroAnalysisSignal(): AbortSignal {
+    this._outroAnalysisController ??= new AbortController()
+    return this._outroAnalysisController.signal
+  }
+
+  private _cancelOutroAnalysis(): void {
+    this._outroAnalysisController?.abort()
+    this._outroAnalysisController = null
+  }
+
   private _clearCrossfadeTimer(): void {
     if (this._crossfadeTimer) clearTimeout(this._crossfadeTimer)
     if (this._crossfadePrepareTimer) clearTimeout(this._crossfadePrepareTimer)
@@ -5107,15 +5132,14 @@ export class Player {
         : this.track.info.length
     if (!Number.isFinite(total) || total <= 0) return false
 
-    const cachedProfile = TransitionProfileCache.get(this.track.info.identifier)
-    if (
-      cachedProfile?.outroProfile?.naturalOutroPointMs &&
-      cachedProfile.outroProfile.naturalOutroPointMs > 0 &&
-      cachedProfile.outroProfile.naturalOutroPointMs < total &&
-      !(this.track.endTime && this.track.endTime > 0)
-    ) {
-      total = cachedProfile.outroProfile.naturalOutroPointMs
-    }
+    const cachedProfile = TransitionProfileCache.get(
+      autoMixTrackKey(this.track)
+    )
+    total = safeAutoMixEnd(
+      total,
+      cachedProfile,
+      Boolean(this.track.endTime && this.track.endTime > 0)
+    )
 
     const currentPosition = _startPosition ?? this._realPosition()
     const remainingMs = Math.max(0, total - currentPosition)
@@ -5138,6 +5162,7 @@ export class Player {
       this._crossfadePrepareTimer = null
       if (this._voiceTimingSuspended || this.isPaused || token !== this._crossfadeToken) return
       this._prepareCrossfadeResource(token, payload).catch((error) => {
+        if (token === this._crossfadeToken) this._cancelOutroAnalysis()
         logger(
           'error',
           'Crossfade',
@@ -5206,10 +5231,32 @@ export class Player {
           remainingMs,
           priority,
           triggerSource: `player:${this.guildId}:nextTrack`,
-          fetchResource: (info, uData, wStart, returnPcm) =>
-            this._fetchResource(info, uData, wStart, returnPcm, false, true)
+          signal: this._outroAnalysisSignal(),
+          fetchResource: (
+            info,
+            uData,
+            wStart,
+            returnPcm,
+            _background,
+            signal
+          ) =>
+            this._fetchResource(
+              info,
+              uData,
+              wStart,
+              returnPcm,
+              false,
+              true,
+              signal
+            )
         })
         .then((profile) => {
+          if (
+            this.track !== currentTrack ||
+            this._crossfadeToken !== token ||
+            this.nextTrack !== payload
+          )
+            return
           outgoingTailRms = profile?.outroProfile?.sourceEndRms
           if (profile?.outroProfile?.naturalOutroPointMs && this.nextResource) {
             this._scheduleCrossfade()
@@ -5235,7 +5282,10 @@ export class Player {
       `Preparing ${payload.info.identifier} for guild ${this.guildId}`
     )
     const urlData = await this.nodelink.sources.getTrackUrl(trackInfo)
-    if (urlData.exception || token !== this._crossfadeToken) return
+    if (urlData.exception || token !== this._crossfadeToken) {
+      if (token === this._crossfadeToken) this._cancelOutroAnalysis()
+      return
+    }
 
     const fetched = await this._fetchResource(
       payload.info,
@@ -5246,10 +5296,12 @@ export class Player {
     )
     if ('exception' in fetched || token !== this._crossfadeToken) {
       if (!('exception' in fetched)) fetched.stream.destroy()
+      if (token === this._crossfadeToken) this._cancelOutroAnalysis()
       return
     }
     if (!fetched.stream.stream) {
       fetched.stream.destroy()
+      this._cancelOutroAnalysis()
       return
     }
 
@@ -5257,15 +5309,15 @@ export class Player {
       fetched.stream.stream as unknown as import('node:stream').Readable,
       {
         durationMs: config.duration,
-        outgoingTrackId: currentTrack.info.identifier,
-        incomingTrackId: payload.info.identifier,
+        outgoingTrackId: autoMixTrackKey(currentTrack),
+        incomingTrackId: autoMixTrackKey(payload),
         getOutgoingTailRms: () =>
-          TransitionProfileCache.get(currentTrack.info.identifier)?.outroProfile
-            ?.sourceEndRms ?? outgoingTailRms,
+          TransitionProfileCache.get(autoMixTrackKey(currentTrack))
+            ?.outroProfile?.sourceEndRms ?? outgoingTailRms,
         getOutgoingProfile: () =>
-          TransitionProfileCache.get(currentTrack.info.identifier) ?? null,
+          TransitionProfileCache.get(autoMixTrackKey(currentTrack)) ?? null,
         getIncomingProfile: () =>
-          TransitionProfileCache.get(payload.info.identifier) ?? null,
+          TransitionProfileCache.get(autoMixTrackKey(payload)) ?? null,
         minBufferMs: config.minBufferMs,
         bufferMs: Math.min(
           30000,
@@ -5280,6 +5332,7 @@ export class Player {
     )
     if (!prepared || token !== this._crossfadeToken) {
       fetched.stream.destroy()
+      if (token === this._crossfadeToken) this._cancelOutroAnalysis()
       return
     }
 
@@ -5318,15 +5371,14 @@ export class Player {
         : this.track.info.length
     if (!Number.isFinite(total) || total <= 0) return false
 
-    const cachedProfile = TransitionProfileCache.get(this.track.info.identifier)
-    if (
-      cachedProfile?.outroProfile?.naturalOutroPointMs &&
-      cachedProfile.outroProfile.naturalOutroPointMs > 0 &&
-      cachedProfile.outroProfile.naturalOutroPointMs < total &&
-      !(this.track.endTime && this.track.endTime > 0)
-    ) {
-      total = cachedProfile.outroProfile.naturalOutroPointMs
-    }
+    const cachedProfile = TransitionProfileCache.get(
+      autoMixTrackKey(this.track)
+    )
+    total = safeAutoMixEnd(
+      total,
+      cachedProfile,
+      Boolean(this.track.endTime && this.track.endTime > 0)
+    )
 
     const position = startPosition ?? this._realPosition()
     const duration = Math.min(config.duration, Math.max(1, total - position))
@@ -5425,6 +5477,7 @@ export class Player {
       this._crossfadeCurrentResource.destroy()
     }
 
+    this._cancelOutroAnalysis()
     this.track = promotedTrack
     this._isRecovering = false
     this._isSeeking = false
@@ -5457,11 +5510,7 @@ export class Player {
   }
 
   private _destroyCrossfadeResources(preserveQueuedTrack = false): void {
-    if (this.nextTrack?.info.identifier) {
-      AutoMixRegistry.getInstance().cancelTrackAnalysis(
-        this.nextTrack.info.identifier
-      )
-    }
+    this._cancelOutroAnalysis()
     const keepQueuedTrack =
       preserveQueuedTrack &&
       this.nextResourceIsCrossfade &&

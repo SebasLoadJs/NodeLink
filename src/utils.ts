@@ -46,6 +46,7 @@ import type {
   VoiceConnectionStats
 } from './typings/utils.types.ts'
 import { defaultSanitizer, LogSanitizer } from './utils/sanitizer.ts'
+import { streamAcquisitionSignal } from './utils/streamAcquisitionSignal.ts'
 
 declare const __BUILD_GIT_INFO__: GitInfo | undefined
 
@@ -2141,6 +2142,7 @@ async function http1makeRequest(
   urlString: string,
   options: HttpRequestOptions = {}
 ): Promise<HttpRequestResult> {
+  options = { ...options, signal: streamAcquisitionSignal(options.signal) }
   const { maxRetries = 3, proxy, signal } = options
   let attempt = 0
 
@@ -2247,6 +2249,7 @@ async function makeRequest(
   options: HttpRequestOptions = {},
   nodelink?: NodelinkRuntime
 ): Promise<HttpRequestResult> {
+  options = { ...options, signal: streamAcquisitionSignal(options.signal) }
   const {
     method = 'GET',
     headers: customHeaders = {},
