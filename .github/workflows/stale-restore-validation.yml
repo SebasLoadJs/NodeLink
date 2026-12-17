@@ -14,7 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: dab7057e3fa4d47d2a632a0e8ba353147071df96
+          ref: 6feecf0a88c525e519c89a273e515fefa83e1e95
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -23,8 +23,8 @@ jobs:
       - run: bun install
       - run: bun run type-check
       - run: bun run build
-      - name: Show compiler output changes
-        run: git diff -- dist/
+      - name: Verify generated output
+        run: git diff --exit-code -- dist/
       - name: Regression against built coordinator
         run: |
           node --input-type=module <<'NODE'
