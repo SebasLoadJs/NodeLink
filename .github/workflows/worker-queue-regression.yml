@@ -4,10 +4,21 @@ jobs:
   verify:
     runs-on: ubuntu-latest
     timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: upstream
+            ref: eea3a86b08fb051587efde6c23dace949cda2af1
+            bug: '1'
+          - version: fixed
+            ref: 669b99912eacb6c133bdb7385096e67547e7fd15
+            bug: '0'
+    name: queue-${{ matrix.version }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: '669b99912eacb6c133bdb7385096e67547e7fd15'
+          ref: ${{ matrix.ref }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -16,17 +27,28 @@ jobs:
       - run: HUSKY=0 bun install
       - run: bun run type-check
       - run: bun run build
-      - run: git diff --exit-code -- dist/
-      - name: Test coalesced commands over real worker socket
+      - if: matrix.version == 'fixed'
+        run: git diff --exit-code -- dist/
+      - name: Test coalesced commands over real worker socket with async plugin interceptor
         env:
-          EXPECT_BUG: '0'
+          EXPECT_BUG: ${{ matrix.bug }}
         run: |
+          mkdir -p plugins
+          cat > plugins/queue-test.js <<'PLUGIN'
+          export default function(nodelink) {
+            nodelink.registerWorkerInterceptor(async (type, payload) => {
+              if (payload?.testDelay) await new Promise(resolve => setTimeout(resolve, payload.testDelay))
+              return type === 'blockedTestCommand'
+            })
+            process.send({type:'queueTestPluginReady'})
+          }
+          PLUGIN
           cat > config.ts <<'CONFIG'
           import { config } from './config.default.ts'
           for (const source of Object.values(config.sources)) {
             if (source && typeof source === 'object' && 'enabled' in source) source.enabled = false
           }
-          config.plugins = []
+          config.plugins = [{ name: 'queue-test', source: 'local', path: 'queue-test.js' }]
           config.logging.level = 'warn'
           export default config
           CONFIG
@@ -53,7 +75,7 @@ jobs:
           child.stdout.pipe(process.stdout)
           child.stderr.pipe(process.stderr)
           const ready = new Promise(resolve => child.on('message', msg => {
-            if (msg.type === 'ready') resolve()
+            if (msg.type === 'queueTestPluginReady') resolve()
           }))
           let socket
           try {
@@ -97,7 +119,7 @@ jobs:
             }
             const key = { sessionId: 'test-session', guildId: '123456789012345678', userId: '123456789012345679' }
             const other = { ...key, guildId: '123456789012345680' }
-            const cold = batch([['createPlayer',key],['createPlayer',key],['destroyPlayer',{...key,silent:true}]])
+            const cold = batch([['createPlayer',{...key,testDelay:200}],['createPlayer',key],['destroyPlayer',{...key,silent:true}],['createPlayer',other]])
             const a = await cold.results
             console.log('cold burst:', JSON.stringify({ responses:a, order }))
             assert.equal(a[0].data.created,true)
@@ -107,17 +129,20 @@ jobs:
             } else {
               assert.equal(a[1].data.created,false)
               assert.equal(a[2].data.destroyed,true)
-              assert.deepEqual(order.slice(0,3), cold.ids)
-              const warm = batch([['createPlayer',key],['createPlayer',other],['invalidTestCommand',key],['destroyPlayer',{...key,silent:true}],['createPlayer',key],['destroyPlayer',{...other,silent:true}]])
+              assert.deepEqual(order.filter(id => cold.ids.slice(0,3).includes(id)), cold.ids.slice(0,3))
+              assert.ok(order.indexOf(cold.ids[3]) < order.indexOf(cold.ids[0]), 'other guild must progress during delayed command')
+              assert.equal((await batch([['destroyPlayer',{...other,silent:true}]]).results)[0].data.destroyed,true)
+              const warm = batch([['createPlayer',key],['createPlayer',other],['blockedTestCommand',key],['invalidTestCommand',key],['destroyPlayer',{...key,silent:true}],['createPlayer',key],['destroyPlayer',{...other,silent:true}]])
               const b = await warm.results
               console.log('warm burst:', JSON.stringify(b))
               assert.equal(b[0].data.created,true)
               assert.equal(b[1].data.created,true)
-              assert.equal(b[2].type,3)
-              assert.equal(b[3].data.destroyed,true)
-              assert.equal(b[4].data.created,true)
-              assert.equal(b[5].data.destroyed,true)
-              assert.deepEqual(order.filter(id => [warm.ids[0],warm.ids[2],warm.ids[3],warm.ids[4]].includes(id)), [warm.ids[0],warm.ids[2],warm.ids[3],warm.ids[4]])
+              assert.equal(b[2].data.intercepted,true)
+              assert.equal(b[3].type,3)
+              assert.equal(b[4].data.destroyed,true)
+              assert.equal(b[5].data.created,true)
+              assert.equal(b[6].data.destroyed,true)
+              assert.deepEqual(order.filter(id => [warm.ids[0],warm.ids[2],warm.ids[3],warm.ids[4],warm.ids[5]].includes(id)), [warm.ids[0],warm.ids[2],warm.ids[3],warm.ids[4],warm.ids[5]])
               const cleanup = await batch([['destroyPlayer',{...key,silent:true}]]).results
               assert.equal(cleanup[0].data.destroyed,true)
               console.log('PASS serial same-guild commands, independent keys, error recovery and queue reuse')
