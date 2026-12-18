@@ -27,6 +27,19 @@ jobs:
       - run: HUSKY=0 bun install
       - run: bun run type-check
       - run: bun run build
+      - name: Verify generated implementation matches checked-in JS
+        run: |
+          node --input-type=module <<'CHECK'
+          import assert from 'node:assert/strict'
+          import { execFileSync } from 'node:child_process'
+          import { readFileSync } from 'node:fs'
+          for(const path of ['dist/src/managers/workerManager.js','dist/src/workers/main.js']){
+            const actual=readFileSync(path,'utf8'), committed=execFileSync('git',['show','HEAD:'+path],{encoding:'utf8'})
+            const strip=s=>s.slice(s.indexOf('import '))
+            assert.equal(strip(actual),strip(committed),path)
+          }
+          console.log('PASS regenerated implementation matches committed JS (excluding compiler import helper)')
+          CHECK
       - name: Stream lifecycle regression over real sockets and HTTP
         env:
           EXPECT_BUG: ${{ matrix.bug }}
@@ -171,4 +184,48 @@ jobs:
             await done
             await rm(dir,{recursive:true,force:true})
           }
+          NODE
+      - name: Master lifecycle edge cases (controlled coordinator)
+        if: matrix.version == 'fixed'
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import WorkerManager from './dist/src/managers/workerManager.js'
+          const manager=Object.create(WorkerManager.prototype)
+          const sends=[]
+          const worker={id:1,process:{pid:123},isConnected:()=>true,send:msg=>sends.push(msg)}
+          Object.assign(manager,{workers:[worker],workerReady:new Set(),workersById:new Map([[1,worker]]),commandSockets:new Map(),eventSockets:new Map(),streamRequests:new Map(),lastSocketRotateAt:0,socketRotateInProgress:false,_safeUnlinkSocketPath(){},_startSocketServer(){},_startCommandSocketServer(){}})
+          const ended=[]
+          function add(id,workerId,throws=false) {
+            const timeout=setTimeout(()=>{},10000)
+            manager.streamRequests.set(id,{id,workerId,req:{url:'/'+id},timeout,cleaned:false,res:{headersSent:false,writeHead(){if(throws)throw Error('client closed')},end(){ended.push(id)}}})
+          }
+          const oldSocket={_workerId:1,destroy(){}}, current={_workerId:1,destroy(){}}
+          manager.eventSockets.set(1,current)
+          add('unaffected',2);add('same-worker',1)
+          manager._removeEventSocket(oldSocket)
+          assert.equal(manager.streamRequests.size,2)
+          manager._registerEventSocket(123,oldSocket)
+          assert.equal(manager.streamRequests.size,1)
+          assert.deepEqual(ended,['same-worker'])
+          assert.equal(manager.eventSockets.get(1),oldSocket)
+          add('broken-client',1,true);add('healthy-client',1)
+          manager._removeEventSocket(oldSocket)
+          assert.equal(manager.streamRequests.size,1)
+          assert.deepEqual(ended,['same-worker','healthy-client'])
+          add('rotation',1)
+          manager._rotateSocketServers('test',1)
+          assert.equal(manager.streamRequests.size,0)
+          assert.ok(ended.includes('unaffected')&&ended.includes('rotation'))
+          add('late',1)
+          manager._sendStreamCommand(worker,{type:'loadStream',requestId:'late',payload:{}})
+          manager._cleanupStreamRequest('late',false)
+          add('valid',1)
+          manager._sendStreamCommand(worker,{type:'loadStream',requestId:'valid',payload:{}})
+          manager.workerReady.add(1)
+          await new Promise(r=>setTimeout(r,200))
+          assert.ok(!sends.some(x=>x.requestId==='late'))
+          assert.ok(sends.some(x=>x.requestId==='valid'))
+          manager._cleanupStreamRequest('valid',false)
+          console.log('PASS stale socket protection, replacement, response error isolation, rotation and deferred-load cancellation')
           NODE
