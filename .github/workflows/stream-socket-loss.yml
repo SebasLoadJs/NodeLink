@@ -1,0 +1,174 @@
+name: Delegated stream socket loss regression
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: upstream
+            ref: eea3a86b08fb051587efde6c23dace949cda2af1
+            bug: '1'
+          - version: fixed
+            ref: ac9036167dc210d65f8c215ee1e0d808ab192e52
+            bug: '0'
+    name: stream-${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+      - run: HUSKY=0 bun install
+      - run: bun run type-check
+      - run: bun run build
+      - name: Stream lifecycle regression over real sockets and HTTP
+        env:
+          EXPECT_BUG: ${{ matrix.bug }}
+        run: |
+          mkdir -p plugins
+          cat > plugins/socket-loss-test.js <<'PLUGIN'
+          import { PassThrough } from 'node:stream'
+          export default function(nodelink){
+            nodelink.sources.getTrackUrl=async info=>({url:'http://local.invalid/'+info.identifier,protocol:'http',format:'pcm',additionalData:{testId:info.identifier}})
+            nodelink.sources.getTrackStream=async (_info,_url,_protocol,additional)=>{
+              const id=additional.testId
+              process.send({type:'test-fetch-start',id})
+              if(id==='pending')await new Promise(resolve=>setTimeout(resolve,500))
+              const stream=new PassThrough()
+              stream.once('close',()=>process.send({type:'test-source-close',id}))
+              process.send({type:'test-source-open',id})
+              if(id==='finite') stream.end(Buffer.from('pcm'))
+              else stream.write(Buffer.from('pcm'))
+              return {stream,type:'pcm'}
+            }
+            process.send({type:'test-plugin-ready'})
+          }
+          PLUGIN
+          cat > config.ts <<'CONFIG'
+          import { config } from './config.default.ts'
+          for(const source of Object.values(config.sources)) {
+            if(source && typeof source==='object' && 'enabled' in source) source.enabled=false
+          }
+          config.plugins=[{name:'socket-loss-test',source:'local',path:'socket-loss-test.js'}]
+          config.logging.level='warn'
+          export default config
+          CONFIG
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { fork } from 'node:child_process'
+          import { once } from 'node:events'
+          import { mkdtemp, rm } from 'node:fs/promises'
+          import { tmpdir } from 'node:os'
+          import { join } from 'node:path'
+          import http from 'node:http'
+          import WorkerManager from './dist/src/managers/workerManager.js'
+          
+          const sleep = ms => new Promise(r => setTimeout(r,ms))
+          async function waitFor(fn, name, limit=5000) {
+            const start = Date.now()
+            while (!fn()) {
+              if (Date.now()-start > limit) throw Error('timed out: '+name)
+              await sleep(10)
+            }
+          }
+          const dir = await mkdtemp(join(tmpdir(),'nl-stream-loss-'))
+          const manager = Object.create(WorkerManager.prototype)
+          Object.assign(manager, {
+            socketPath:join(dir,'events.sock'), workers:[], workersById:new Map(),
+            eventSockets:new Map(),commandSockets:new Map(),streamRequests:new Map(),
+            workerReady:new Set([1]), statsUpdateBatch:new Map(), _flushStatsUpdates(){},
+          })
+          manager._startSocketServer()
+          await once(manager.server,'listening')
+          const child = fork('./dist/src/workers/main.js',[],{
+            silent:true,execArgv:[],env:{...process.env,EVENT_SOCKET_PATH:manager.socketPath}
+          })
+          child.stdout.pipe(process.stdout)
+          child.stderr.pipe(process.stderr)
+          const messages = []
+          child.on('message',msg=>messages.push(msg))
+          const worker = { id:1, process:child, isConnected:()=>child.connected, send:msg=>child.send(msg) }
+          manager.workers.push(worker)
+          manager.workersById.set(1,worker)
+          manager.getBestWorker=()=>worker
+          const upstream = http.createServer((req,res)=>{
+            const id=req.url.slice(1)
+            if(!manager.delegateStream(req,res,{decodedTrackInfo:{identifier:id,sourceName:'test'},passthrough:true})) {
+              res.writeHead(503); res.end()
+            }
+          })
+          upstream.listen(0,'127.0.0.1')
+          await once(upstream,'listening')
+          const clients=[]
+          function request(id) {
+            const result={id,body:'',ended:false,status:null,error:null}
+            const req=http.get({host:'127.0.0.1',port:upstream.address().port,path:'/'+id},res=>{
+              result.status=res.statusCode
+              res.on('data',chunk=>result.body+=chunk.toString())
+              res.on('end',()=>result.ended=true)
+              res.on('error',e=>result.error=e.message)
+            })
+            req.on('error',e=>result.error=e.message)
+            clients.push(req)
+            return result
+          }
+          const event=(type,id)=>messages.some(m=>m.type===type && (id===undefined||m.id===id))
+          const deadline=setTimeout(()=>{console.error('test deadline exceeded');process.exit(1)},18000)
+          try {
+            await waitFor(()=>manager.eventSockets.has(1)&&event('test-plugin-ready'),'worker socket and plugin')
+            const finite=request('finite')
+            await waitFor(()=>finite.ended,'normal finite stream')
+            assert.equal(finite.status,200); assert.equal(finite.body,'pcm')
+            assert.equal(manager.streamRequests.size,0)
+            const active=request('active')
+            const pending=request('pending')
+            await waitFor(()=>active.body==='pcm'&&event('test-fetch-start','pending'),'active chunk and pending fetch')
+            assert.equal(manager.streamRequests.size,2)
+            const activeEntry=[...manager.streamRequests.values()].find(r=>r.req.url==='/active')
+            assert.equal(activeEntry.timeout,null)
+            manager.eventSockets.get(1).destroy()
+            await waitFor(()=>!manager.eventSockets.has(1),'manager disconnected socket')
+            await waitFor(()=>event('test-source-open','pending'),'delayed source opened')
+            await sleep(250)
+            const evidence={retained:manager.streamRequests.size,activeEnded:active.ended,pendingEnded:pending.ended,pendingStatus:pending.status,activeSourceClosed:event('test-source-close','active'),pendingSourceClosed:event('test-source-close','pending')}
+            console.log('socket loss evidence:',JSON.stringify(evidence))
+            if(process.env.EXPECT_BUG==='1'){
+              assert.equal(evidence.retained,2)
+              assert.equal(evidence.activeEnded,false)
+              assert.equal(evidence.activeSourceClosed,false)
+              assert.equal(evidence.pendingSourceClosed,false)
+              console.log('REPRODUCED retained HTTP requests and source streams')
+            }else{
+              assert.equal(evidence.retained,0)
+              assert.equal(evidence.activeEnded,true)
+              assert.equal(evidence.pendingEnded,true)
+              assert.equal(evidence.pendingStatus,500)
+              assert.equal(evidence.activeSourceClosed,true)
+              assert.equal(evidence.pendingSourceClosed,true)
+              await waitFor(()=>manager.eventSockets.has(1),'worker reconnection')
+              const recovered=request('finite')
+              await waitFor(()=>recovered.ended,'post-reconnect finite stream')
+              assert.equal(recovered.body,'pcm')
+              assert.equal(manager.streamRequests.size,0)
+              console.log('PASS active and pending stream cleanup, normal stream, worker reconnect')
+            }
+          }finally{
+            clearTimeout(deadline)
+            for(const req of clients) req.destroy()
+            for(const id of [...manager.streamRequests.keys()]) manager._cleanupStreamRequest(id,false)
+            for(const s of manager.eventSockets.values())s.destroy()
+            upstream.closeAllConnections()
+            upstream.close()
+            manager.server.close()
+            const done=once(child,'exit')
+            child.kill('SIGKILL')
+            await done
+            await rm(dir,{recursive:true,force:true})
+          }
+          NODE
