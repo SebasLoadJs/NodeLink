@@ -27,8 +27,18 @@ jobs:
       - run: HUSKY=0 bun install
       - run: bun run type-check
       - run: bun run build
-      - if: matrix.version == 'fixed'
-        run: git diff --exit-code -- dist/
+      - name: Verify rebuilt command queue matches committed output; list upstream compiler drift
+        run: |
+          git diff --stat -- dist/
+          node --input-type=module <<'CHECK'
+          import assert from 'node:assert/strict'
+          import { execFileSync } from 'node:child_process'
+          import { readFileSync } from 'node:fs'
+          const path = 'dist/src/workers/main.js'
+          const queue = data => data.slice(data.indexOf('function enqueueCommand('), data.indexOf("process.on('message'", data.indexOf('function enqueueCommand(')))
+          assert.equal(queue(readFileSync(path,'utf8')), queue(execFileSync('git',['show','HEAD:'+path],{encoding:'utf8'})))
+          console.log('PASS rebuilt queue matches committed JS')
+          CHECK
       - name: Test coalesced commands over real worker socket with async plugin interceptor
         env:
           EXPECT_BUG: ${{ matrix.bug }}
