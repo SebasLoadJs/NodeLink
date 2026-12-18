@@ -1224,7 +1224,10 @@ const handleSocketDisconnect = (
   socket: net.Socket
 ): void => {
   if (socketType === 'event') {
-    if (eventSocket === socket) eventSocket = null
+    if (eventSocket === socket) {
+      eventSocket = null
+      cancelActiveStreams()
+    }
   } else if (commandSocket === socket) {
     commandSocket = null
     const err = new Error('Master command socket disconnected')
@@ -2066,8 +2069,14 @@ async function startLoadStream(
   streamId: string,
   payload: LoadStreamPayload | undefined
 ): Promise<void> {
-  if (!eventSocket || eventSocket.destroyed) {
+  const streamSocket = eventSocket
+  if (!streamSocket || streamSocket.destroyed) {
     throw new Error('Event socket unavailable')
+  }
+  const ensureEventSocket = (): void => {
+    if (eventSocket !== streamSocket || streamSocket.destroyed) {
+      throw new Error('Event socket disconnected during stream setup')
+    }
   }
 
   const trackInfo: TrackInfo | undefined = payload?.decodedTrackInfo
@@ -2079,6 +2088,7 @@ async function startLoadStream(
     trackInfo,
     payload?.itag
   )) as TrackUrlResult
+  ensureEventSocket()
   if (urlResult.exception) {
     throw new Error(urlResult.exception.message || 'Failed to get track URL')
   }
@@ -2096,27 +2106,34 @@ async function startLoadStream(
     additionalData
   )) as TrackStreamResult & { type?: string }
 
-  if (fetched.exception || !fetched.stream) {
-    throw new Error(fetched.exception?.message || 'Failed to load stream')
-  }
-
   let pcmStream: PCMStream
-  if (payload?.passthrough) {
-    pcmStream = fetched.stream as unknown as PCMStream
-  } else {
-    const createPCMStream = await getCreatePCMStream()
-    pcmStream = createPCMStream(
-      payload?.guildId ?? 'worker-stream',
-      fetched.stream as NonNullable<typeof fetched.stream>,
-      fetched.type || (urlResult.format as string) || 'unknown',
-      nodelink as unknown as NodeLink,
-      (payload?.volume ?? 100) / 100,
-      payload?.filters || {},
-      nodelink.options.playback?.audio?.loudnessNormalizer ?? false,
-      (urlResult.newTrack?.info || trackInfo).sourceName === 'http'
-        ? urlResult.url
-        : undefined
-    ) as unknown as PCMStream
+  try {
+    ensureEventSocket()
+    if (fetched.exception || !fetched.stream) {
+      throw new Error(fetched.exception?.message || 'Failed to load stream')
+    }
+
+    if (payload?.passthrough) {
+      pcmStream = fetched.stream as unknown as PCMStream
+    } else {
+      const createPCMStream = await getCreatePCMStream()
+      ensureEventSocket()
+      pcmStream = createPCMStream(
+        payload?.guildId ?? 'worker-stream',
+        fetched.stream as NonNullable<typeof fetched.stream>,
+        fetched.type || (urlResult.format as string) || 'unknown',
+        nodelink as unknown as NodeLink,
+        (payload?.volume ?? 100) / 100,
+        payload?.filters || {},
+        nodelink.options.playback?.audio?.loudnessNormalizer ?? false,
+        (urlResult.newTrack?.info || trackInfo).sourceName === 'http'
+          ? urlResult.url
+          : undefined
+      ) as unknown as PCMStream
+    }
+  } catch (error) {
+    if (fetched.stream && !fetched.stream.destroyed) fetched.stream.destroy()
+    throw error
   }
 
   const entry: ActiveStreamEntry = {
@@ -2161,6 +2178,10 @@ function cancelStream(streamId: string): boolean {
   streamLifecycle.cancelled++
   cleanupActiveStream(streamId, entry)
   return true
+}
+
+function cancelActiveStreams(): void {
+  for (const streamId of activeStreams.keys()) cancelStream(streamId)
 }
 
 /**
@@ -2684,6 +2705,7 @@ process.on('message', (msg: unknown) => {
         eventSocket?.destroy()
       } catch {}
       eventSocket = null
+      cancelActiveStreams()
       connectEventSocket()
     }
 

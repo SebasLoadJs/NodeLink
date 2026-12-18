@@ -897,6 +897,7 @@ export default class WorkerManager {
     if (!worker) return
     const existing = this.eventSockets.get(worker.id)
     if (existing && existing !== eventSocket) {
+      this._failStreamsForWorker(worker.id, 'Worker event socket replaced')
       try {
         existing.destroy()
       } catch {}
@@ -910,6 +911,7 @@ export default class WorkerManager {
     if (!workerId) return
     if (this.eventSockets.get(workerId) === eventSocket) {
       this.eventSockets.delete(workerId)
+      this._failStreamsForWorker(workerId, 'Worker event socket disconnected')
     }
   }
 
@@ -1135,6 +1137,13 @@ export default class WorkerManager {
       `Rotating internal sockets after ${reason} (worker ${sourceWorkerId})`
     )
 
+    const streamWorkerIds = new Set(
+      Array.from(this.streamRequests.values(), (request) => request.workerId)
+    )
+    for (const workerId of streamWorkerIds) {
+      this._failStreamsForWorker(workerId, 'Worker event sockets rotated')
+    }
+
     for (const socket of this.eventSockets.values()) {
       try {
         socket.destroy()
@@ -1324,29 +1333,28 @@ export default class WorkerManager {
     workerId: number,
     reason = 'Worker exited'
   ): void {
-    const streamIds: string[] = []
     for (const [streamId, request] of this.streamRequests) {
       if (request.workerId !== workerId) continue
-      streamIds.push(streamId)
-
-      if (!request.res.headersSent) {
-        request.res.writeHead(500, { 'Content-Type': 'application/json' })
-        request.res.end(
-          JSON.stringify({
-            timestamp: Date.now(),
-            status: 500,
-            error: 'Worker Error',
-            message: reason,
-            path: request.req.url
-          })
-        )
-      } else {
-        request.res.end()
-      }
-    }
-
-    for (const streamId of streamIds) {
       this._cleanupStreamRequest(streamId, false)
+
+      try {
+        if (!request.res.headersSent) {
+          request.res.writeHead(500, { 'Content-Type': 'application/json' })
+          request.res.end(
+            JSON.stringify({
+              timestamp: Date.now(),
+              status: 500,
+              error: 'Worker Error',
+              message: reason,
+              path: request.req.url
+            })
+          )
+        } else {
+          request.res.end()
+        }
+      } catch {
+        // A disconnected client must not prevent cleanup of other requests.
+      }
     }
   }
 
@@ -1383,6 +1391,10 @@ export default class WorkerManager {
     let attempts = 0
     const checkReady = setInterval(() => {
       attempts++
+      if (msg.type === 'loadStream' && !this.streamRequests.has(msg.requestId)) {
+        clearInterval(checkReady)
+        return
+      }
       if (!worker.isConnected() && !this.commandSockets.has(worker.id)) {
         clearInterval(checkReady)
         return

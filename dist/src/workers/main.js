@@ -825,8 +825,10 @@ const notifySocketDisconnected = (socketType) => {
 };
 const handleSocketDisconnect = (socketType, socket) => {
     if (socketType === 'event') {
-        if (eventSocket === socket)
+        if (eventSocket === socket) {
             eventSocket = null;
+            cancelActiveStreams();
+        }
     }
     else if (commandSocket === socket) {
         commandSocket = null;
@@ -1505,14 +1507,21 @@ function cleanupActiveStream(streamId, entry) {
  * Resolve and fetch a PCM stream, forwarding chunks through the event socket.
  */
 async function startLoadStream(streamId, payload) {
-    if (!eventSocket || eventSocket.destroyed) {
+    const streamSocket = eventSocket;
+    if (!streamSocket || streamSocket.destroyed) {
         throw new Error('Event socket unavailable');
     }
+    const ensureEventSocket = () => {
+        if (eventSocket !== streamSocket || streamSocket.destroyed) {
+            throw new Error('Event socket disconnected during stream setup');
+        }
+    };
     const trackInfo = payload?.decodedTrackInfo;
     if (!trackInfo) {
         throw new Error('Invalid encoded track');
     }
     const urlResult = (await nodelink.sources.getTrackUrl(trackInfo, payload?.itag));
+    ensureEventSocket();
     if (urlResult.exception) {
         throw new Error(urlResult.exception.message || 'Failed to get track URL');
     }
@@ -1522,18 +1531,27 @@ async function startLoadStream(streamId, payload) {
         position: payload?.position || 0
     };
     const fetched = (await nodelink.sources.getTrackStream(urlResult.newTrack?.info || trackInfo, urlResult.url, urlResult.protocol, additionalData));
-    if (fetched.exception || !fetched.stream) {
-        throw new Error(fetched.exception?.message || 'Failed to load stream');
-    }
     let pcmStream;
-    if (payload?.passthrough) {
-        pcmStream = fetched.stream;
+    try {
+        ensureEventSocket();
+        if (fetched.exception || !fetched.stream) {
+            throw new Error(fetched.exception?.message || 'Failed to load stream');
+        }
+        if (payload?.passthrough) {
+            pcmStream = fetched.stream;
+        }
+        else {
+            const createPCMStream = await getCreatePCMStream();
+            ensureEventSocket();
+            pcmStream = createPCMStream(payload?.guildId ?? 'worker-stream', fetched.stream, fetched.type || urlResult.format || 'unknown', nodelink, (payload?.volume ?? 100) / 100, payload?.filters || {}, nodelink.options.playback?.audio?.loudnessNormalizer ?? false, (urlResult.newTrack?.info || trackInfo).sourceName === 'http'
+                ? urlResult.url
+                : undefined);
+        }
     }
-    else {
-        const createPCMStream = await getCreatePCMStream();
-        pcmStream = createPCMStream(payload?.guildId ?? 'worker-stream', fetched.stream, fetched.type || urlResult.format || 'unknown', nodelink, (payload?.volume ?? 100) / 100, payload?.filters || {}, nodelink.options.playback?.audio?.loudnessNormalizer ?? false, (urlResult.newTrack?.info || trackInfo).sourceName === 'http'
-            ? urlResult.url
-            : undefined);
+    catch (error) {
+        if (fetched.stream && !fetched.stream.destroyed)
+            fetched.stream.destroy();
+        throw error;
     }
     const entry = {
         pcmStream,
@@ -1575,6 +1593,10 @@ function cancelStream(streamId) {
     streamLifecycle.cancelled++;
     cleanupActiveStream(streamId, entry);
     return true;
+}
+function cancelActiveStreams() {
+    for (const streamId of activeStreams.keys())
+        cancelStream(streamId);
 }
 /**
  * Process queued commands for a guild key sequentially.
@@ -1968,6 +1990,7 @@ process.on('message', (msg) => {
             }
             catch { }
             eventSocket = null;
+            cancelActiveStreams();
             connectEventSocket();
         }
         if (nextCommandPath) {
