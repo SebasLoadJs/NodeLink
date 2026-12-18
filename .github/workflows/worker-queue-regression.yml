@@ -7,7 +7,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 'eea3a86b08fb051587efde6c23dace949cda2af1'
+          ref: '669b99912eacb6c133bdb7385096e67547e7fd15'
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
@@ -16,9 +16,10 @@ jobs:
       - run: HUSKY=0 bun install
       - run: bun run type-check
       - run: bun run build
+      - run: git diff --exit-code -- dist/
       - name: Test coalesced commands over real worker socket
         env:
-          EXPECT_BUG: '1'
+          EXPECT_BUG: '0'
         run: |
           cat > config.ts <<'CONFIG'
           import { config } from './config.default.ts'
