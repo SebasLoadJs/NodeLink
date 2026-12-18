@@ -1920,11 +1920,13 @@ function enqueueCommand(type, requestId, payload) {
         });
     }
     const queueEntry = guildQueues.get(queueKey);
-    if (queueEntry) {
-        enqueueHeadQueue(queueEntry.queue, { type, requestId, payload });
-    }
-    if (!queueEntry?.processing)
+    if (!queueEntry)
+        return;
+    enqueueHeadQueue(queueEntry.queue, { type, requestId, payload });
+    if (!queueEntry.processing) {
+        queueEntry.processing = true;
         setImmediate(() => processQueue(queueKey));
+    }
 }
 process.on('message', (msg) => {
     nodelink.pluginManager?.callHook('onIPCMessage', msg);
