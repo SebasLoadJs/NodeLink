@@ -1,0 +1,133 @@
+name: Worker command queue regression
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 'eea3a86b08fb051587efde6c23dace949cda2af1'
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+      - run: HUSKY=0 bun install
+      - run: bun run type-check
+      - run: bun run build
+      - name: Test coalesced commands over real worker socket
+        env:
+          EXPECT_BUG: '1'
+        run: |
+          cat > config.ts <<'CONFIG'
+          import { config } from './config.default.ts'
+          for (const source of Object.values(config.sources)) {
+            if (source && typeof source === 'object' && 'enabled' in source) source.enabled = false
+          }
+          config.plugins = []
+          config.logging.level = 'warn'
+          export default config
+          CONFIG
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { fork } from 'node:child_process'
+          import { once } from 'node:events'
+          import { mkdtemp, rm } from 'node:fs/promises'
+          import { tmpdir } from 'node:os'
+          import { join } from 'node:path'
+          import net from 'node:net'
+          import v8 from 'node:v8'
+          
+          const dir = await mkdtemp(join(tmpdir(), 'nl-queue-'))
+          const path = join(dir, 'cmd.sock')
+          const server = net.createServer()
+          const deadline = setTimeout(() => { console.error('Test timed out'); process.exit(1) }, 25000)
+          server.listen(path)
+          await once(server, 'listening')
+          const connection = once(server, 'connection')
+          const child = fork('./dist/src/workers/main.js', [], {
+            silent: true, execArgv: [], env: { ...process.env, COMMAND_SOCKET_PATH: path }
+          })
+          child.stdout.pipe(process.stdout)
+          child.stderr.pipe(process.stderr)
+          const ready = new Promise(resolve => child.on('message', msg => {
+            if (msg.type === 'ready') resolve()
+          }))
+          let socket
+          try {
+            ;[socket] = await connection
+            let buffer = Buffer.alloc(0)
+            let nextId = 0
+            const pending = new Map()
+            const order = []
+            let onHello
+            const hello = new Promise(resolve => { onHello = resolve })
+            socket.on('data', chunk => {
+              buffer = Buffer.concat([buffer, chunk])
+              while (buffer.length >= 6) {
+                const idLen = buffer[0], type = buffer[1], len = buffer.readUInt32BE(2)
+                const total = 6 + idLen + len
+                if (buffer.length < total) break
+                const id = buffer.toString('utf8', 6, 6 + idLen)
+                const data = v8.deserialize(buffer.subarray(6 + idLen, total))
+                buffer = buffer.subarray(total)
+                if (type === 0) { onHello(); continue }
+                if (!pending.has(id)) continue
+                order.push(id)
+                pending.get(id)({ type, data })
+                pending.delete(id)
+              }
+            })
+            await Promise.all([ready, hello])
+            function batch(commands) {
+              const frames = [], replies = [], ids = []
+              for (const [type,payload] of commands) {
+                const id = String(++nextId), idBuf = Buffer.from(id)
+                const body = v8.serialize({ type, payload })
+                const header = Buffer.alloc(6)
+                header[0] = idBuf.length; header[1] = 1; header.writeUInt32BE(body.length, 2)
+                frames.push(Buffer.concat([header,idBuf,body]))
+                replies.push(new Promise(resolve => pending.set(id, resolve)))
+                ids.push(id)
+              }
+              socket.write(Buffer.concat(frames))
+              return { ids, results: Promise.all(replies) }
+            }
+            const key = { sessionId: 'test-session', guildId: '123456789012345678', userId: '123456789012345679' }
+            const other = { ...key, guildId: '123456789012345680' }
+            const cold = batch([['createPlayer',key],['createPlayer',key],['destroyPlayer',{...key,silent:true}]])
+            const a = await cold.results
+            console.log('cold burst:', JSON.stringify({ responses:a, order }))
+            assert.equal(a[0].data.created,true)
+            if (process.env.EXPECT_BUG === '1') {
+              assert.ok(a[1].data.created === true || a[2].data.destroyed === false, 'race must reproduce')
+              console.log('REPRODUCED same-guild overlapping commands')
+            } else {
+              assert.equal(a[1].data.created,false)
+              assert.equal(a[2].data.destroyed,true)
+              assert.deepEqual(order.slice(0,3), cold.ids)
+              const warm = batch([['createPlayer',key],['createPlayer',other],['invalidTestCommand',key],['destroyPlayer',{...key,silent:true}],['createPlayer',key],['destroyPlayer',{...other,silent:true}]])
+              const b = await warm.results
+              console.log('warm burst:', JSON.stringify(b))
+              assert.equal(b[0].data.created,true)
+              assert.equal(b[1].data.created,true)
+              assert.equal(b[2].type,3)
+              assert.equal(b[3].data.destroyed,true)
+              assert.equal(b[4].data.created,true)
+              assert.equal(b[5].data.destroyed,true)
+              assert.deepEqual(order.filter(id => [warm.ids[0],warm.ids[2],warm.ids[3],warm.ids[4]].includes(id)), [warm.ids[0],warm.ids[2],warm.ids[3],warm.ids[4]])
+              const cleanup = await batch([['destroyPlayer',{...key,silent:true}]]).results
+              assert.equal(cleanup[0].data.destroyed,true)
+              console.log('PASS serial same-guild commands, independent keys, error recovery and queue reuse')
+            }
+          } finally {
+            clearTimeout(deadline)
+            socket?.destroy()
+            const done = once(child,'exit')
+            child.kill('SIGKILL')
+            await done
+            server.close()
+            await rm(dir,{recursive:true,force:true})
+          }
+          NODE
