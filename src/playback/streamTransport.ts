@@ -957,8 +957,14 @@ export class StreamRegistry {
     for (const [id, entry] of this.entries.entries()) {
       this._invalidateToken(entry)
       this._clearTimer(entry)
-      if (entry.socket && !entry.socket.destroyed) entry.socket.destroy()
+      entry.state = 'cancelled'
+      const socket = entry.socket
+      entry.socket = null
       this.entries.delete(id)
+      if (socket && !socket.destroyed) socket.destroy()
+      entry.reserveStream.signalError(
+        new Error('Stream transport server stopped')
+      )
     }
   }
 
