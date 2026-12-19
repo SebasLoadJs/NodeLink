@@ -1,0 +1,140 @@
+name: Stream transport shutdown regression
+on: [push]
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: upstream
+            ref: dae497a2887df566e3229e0bc84da9c6fb9a3d7b
+            bug: '1'
+          - version: fixed
+            ref: 78159e4029e2161e3857532f6aea9d395fa196ba
+            bug: '0'
+    name: shutdown-${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: oven-sh/setup-bun@v2
+      - run: HUSKY=0 bun install
+      - run: bun run type-check
+      - run: bun run build
+      - run: git diff --exit-code -- dist/src/playback/streamTransport.js
+      - name: Test real transport server shutdown and restart
+        env:
+          EXPECT_BUG: ${{ matrix.bug }}
+        run: |
+          node --input-type=module <<'NODE'
+          import assert from 'node:assert/strict'
+          import { mkdtemp,rm } from 'node:fs/promises'
+          import { tmpdir } from 'node:os'
+          import { join } from 'node:path'
+          import { PassThrough,Readable } from 'node:stream'
+          import { StreamTransportServer,StreamTransportClient } from './dist/src/playback/streamTransport.js'
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms))
+          const dir=await mkdtemp(join(tmpdir(),'nl-transport-'))
+          const server=new StreamTransportServer({socketPath:join(dir,'regression.sock'),runtimeDir:dir})
+          const sessions=[]
+          function makeSession(name,options={}){
+            const info={name,cancelCount:0,errors:[],closeCount:0}
+            const session=server.createStreamSession({playerId:name,onCancel:()=>{info.cancelCount++},...options})
+            session.stream.on('error',err=>info.errors.push(err.message))
+            session.stream.on('close',()=>info.closeCount++)
+            sessions.push(session)
+            return {session,info}
+          }
+          function clientOf(session,source){
+            return new StreamTransportClient({socketPath:session.socketPath,streamIdBytes:session.streamIdBytes,securityTokenBytes:session.securityTokenBytes,sourceStream:source})
+          }
+          async function waitFor(check,name){
+            const start=Date.now()
+            while(!check()){if(Date.now()-start>4000)throw Error('timeout: '+name);await sleep(10)}
+          }
+          async function finite(name){
+            const {session,info}=makeSession(name)
+            const payload=Buffer.from('test stream content')
+            const client=clientOf(session,Readable.from([payload]))
+            const result=client.run()
+            const chunks=[]
+            for await(const chunk of session.stream)chunks.push(chunk)
+            assert.deepEqual(Buffer.concat(chunks),payload)
+            assert.equal((await result).completedNormally,true)
+            assert.equal(info.cancelCount,0)
+          }
+          const deadline=setTimeout(()=>{console.error('test timed out');process.exit(1)},15000)
+          try {
+            await server.start()
+            await finite('normal')
+            const source=new PassThrough()
+            const connected=makeSession('connected')
+            const client=clientOf(connected.session,source)
+            const clientDone=client.run().catch(error=>({error:error.message}))
+            source.write(Buffer.alloc(65536,7))
+            await waitFor(()=>connected.session.stream.currentReserveBytes>=65536,'connected buffer')
+            assert.ok(server.getStats().globalReserveUsedBytes>=65536)
+            const waiting=Array.from({length:8},(_,i)=>makeSession('waiting-'+i,{authTimeoutMs:5000}))
+            const before=server.getStats()
+            assert.equal(before.activeRegistrations,9)
+            await server.stop()
+            await waitFor(()=>source.destroyed,'source release')
+            await clientDone
+            await sleep(50)
+            const evidence={
+              waiting:waiting.length,
+              waitingDestroyed:waiting.filter(x=>x.session.stream.destroyed).length,
+              waitingCallbacks:waiting.reduce((n,x)=>n+x.info.cancelCount,0),
+              waitingCloseEvents:waiting.reduce((n,x)=>n+x.info.closeCount,0),
+              activeDestroyed:connected.session.stream.destroyed,
+              activeCallbacks:connected.info.cancelCount,
+              activeErrors:connected.info.errors,
+              registry:server.getStats().activeRegistrations,
+              budget:server.getStats().globalReserveUsedBytes,
+              unexpectedDisconnects:server.getStats().unexpectedDisconnects
+            }
+            console.log('shutdown evidence:',JSON.stringify(evidence))
+            assert.equal(evidence.registry,0)
+            assert.equal(evidence.budget,0)
+            assert.equal(evidence.activeDestroyed,true)
+            assert.equal(evidence.activeCallbacks,1)
+            if(process.env.EXPECT_BUG==='1'){
+              assert.equal(evidence.waitingDestroyed,0)
+              assert.equal(evidence.waitingCallbacks,0)
+              assert.equal(evidence.waitingCloseEvents,0)
+              console.log('REPRODUCED waiting streams left open after shutdown')
+            }else{
+              assert.equal(evidence.waitingDestroyed,8)
+              assert.equal(evidence.waitingCallbacks,8)
+              assert.equal(evidence.waitingCloseEvents,8)
+              assert.equal(evidence.unexpectedDisconnects,0)
+              assert.deepEqual(evidence.activeErrors,['Stream transport server stopped'])
+              for(const x of waiting)assert.deepEqual(x.info.errors,['Stream transport server stopped'])
+              await server.stop()
+              for(const x of waiting)assert.equal(x.info.cancelCount,1)
+              await server.start()
+              await finite('after-restart')
+              const cancelled=makeSession('explicit cancel')
+              cancelled.session.cancel();cancelled.session.cancel()
+              await waitFor(()=>cancelled.info.closeCount===1,'explicit cancel')
+              assert.equal(cancelled.info.cancelCount,1)
+              const expired=makeSession('expired',{authTimeoutMs:60})
+              await waitFor(()=>expired.info.closeCount===1,'authentication expiry')
+              assert.equal(expired.info.cancelCount,1)
+              assert.match(expired.info.errors[0],/auth expired/)
+              assert.equal(server.getStats().activeRegistrations,0)
+              console.log('PASS shutdown, idempotent stop, restart, explicit cancel and expiry')
+            }
+          } finally {
+            clearTimeout(deadline)
+            for(const session of sessions)if(!session.stream.destroyed)session.cancel()
+            await server.stop()
+            await rm(dir,{recursive:true,force:true})
+          }
+          NODE
