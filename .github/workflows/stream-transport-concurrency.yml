@@ -4,18 +4,33 @@ jobs:
   bench:
     runs-on: ubuntu-latest
     timeout-minutes: 6
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: upstream
+            ref: dae497a2887df566e3229e0bc84da9c6fb9a3d7b
+            bug: '1'
+          - version: fixed
+            ref: 991f0f531a7cfa41ac278b09bf33376fd1b2914f
+            bug: '0'
+    name: bench-${{ matrix.version }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 'dae497a2887df566e3229e0bc84da9c6fb9a3d7b'
+          ref: ${{ matrix.ref }}
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 24
       - uses: oven-sh/setup-bun@v2
       - run: HUSKY=0 bun install
+      - run: bun run type-check
       - run: bun run build
-      - name: Measure loopback stream transport
+      - run: git diff --exit-code -- dist/src/playback/streamTransport.js
+      - name: Measure loopback stream transport and verify budget balance
+        env:
+          EXPECT_BUG: ${{ matrix.bug }}
         run: |
           node --expose-gc --input-type=module <<'NODE'
           import assert from 'node:assert/strict'
@@ -58,6 +73,16 @@ jobs:
            const actual=list.reduce((a,s)=>a+s.stream.currentReserveBytes,0)
            const internal=list.reduce((a,s)=>a+s.stream.readableLength,0)
            console.log('pressure metrics:',JSON.stringify({sessions:n,configuredBudget:snap.globalReserveLimitBytes,reportedBudget:snap.globalReserveUsedBytes,actualReserve:actual,readableBuffers:internal,accepted:snap.totalAcceptedStreams}))
+           assert.equal(actual,n*chunkBytes)
+           if(process.env.EXPECT_BUG==='1'){
+             assert.equal(snap.globalReserveUsedBytes,0)
+           }else{
+             assert.equal(snap.globalReserveUsedBytes,actual)
+             const partial=list[0].stream.read(65536)
+             assert.equal(partial.length,65536)
+             assert.equal(server.getStats().globalReserveUsedBytes,actual-65536)
+             console.log('PASS partial read releases precisely 65536 budget bytes')
+           }
            for(const s of list)s.cancel()
            await Promise.all(producers)
            await waitFor(()=>server.getStats().activeRegistrations===0 && server.getStats().globalReserveUsedBytes===0,'pressure cleanup')
@@ -69,14 +94,18 @@ jobs:
            const lag=monitorEventLoopDelay({resolution:10});lag.enable()
            const peak={rss:before.rss,heap:before.heapUsed,external:before.external,arrayBuffers:before.arrayBuffers,reserve:0,budget:0}
            const records=[]
+           let maxAccountingError=0
            const tick=setInterval(()=>{
              const mem=process.memoryUsage()
              peak.rss=Math.max(peak.rss,mem.rss)
              peak.heap=Math.max(peak.heap,mem.heapUsed)
              peak.external=Math.max(peak.external,mem.external)
              peak.arrayBuffers=Math.max(peak.arrayBuffers,mem.arrayBuffers)
-             peak.reserve=Math.max(peak.reserve,records.reduce((a,s)=>a+s.stream.currentReserveBytes,0))
-             peak.budget=Math.max(peak.budget,server.getStats().globalReserveUsedBytes)
+             const actual=records.filter(s=>!s.stream.destroyed).reduce((a,s)=>a+s.stream.currentReserveBytes,0)
+             const reported=server.getStats().globalReserveUsedBytes
+             peak.reserve=Math.max(peak.reserve,actual)
+             peak.budget=Math.max(peak.budget,reported)
+             maxAccountingError=Math.max(maxAccountingError,Math.abs(actual-reported))
            },5)
            const totalPer=512*1024,chunkBytes=16*1024
            try{
@@ -104,14 +133,24 @@ jobs:
              const elapsed=performance.now()-start
              const used=process.cpuUsage(cpu);const cpuMs=(used.user+used.system)/1000
              const after=server.getStats()
-             console.log('benchmark:',JSON.stringify({streams:n,dataMiB:mib(received),wallMs:+elapsed.toFixed(1),cpuMs:+cpuMs.toFixed(1),cpuOneCorePercent:+(cpuMs/elapsed*100).toFixed(1),rssBaselineMiB:mib(before.rss),rssPeakMiB:mib(peak.rss),heapPeakMiB:mib(peak.heap),externalPeakMiB:mib(peak.external),arrayBuffersPeakMiB:mib(peak.arrayBuffers),reservePeakMiB:mib(peak.reserve),reportedBudgetPeakMiB:mib(peak.budget),eventLoopP95Ms:+(lag.percentile(95)/1e6).toFixed(2),remainingRegistrations:after.activeRegistrations,remainingBudget:after.globalReserveUsedBytes}))
+             console.log('benchmark:',JSON.stringify({streams:n,dataMiB:mib(received),wallMs:+elapsed.toFixed(1),cpuMs:+cpuMs.toFixed(1),cpuOneCorePercent:+(cpuMs/elapsed*100).toFixed(1),rssBaselineMiB:mib(before.rss),rssPeakMiB:mib(peak.rss),heapPeakMiB:mib(peak.heap),externalPeakMiB:mib(peak.external),arrayBuffersPeakMiB:mib(peak.arrayBuffers),reservePeakMiB:mib(peak.reserve),reportedBudgetPeakMiB:mib(peak.budget),eventLoopP95Ms:+(lag.percentile(95)/1e6).toFixed(2),remainingRegistrations:after.activeRegistrations,remainingBudget:after.globalReserveUsedBytes,maxAccountingErrorBytes:maxAccountingError}))
              assert.equal(after.activeRegistrations,0);assert.equal(after.globalReserveUsedBytes,0)
+             if(process.env.EXPECT_BUG==='0')assert.equal(maxAccountingError,0)
            }finally{clearInterval(tick);lag.disable()}
           }
           const deadline=setTimeout(()=>{console.error('test deadline exceeded');process.exit(1)},30000)
           try{
            await server.start()
            await pressure()
+           // Verify direct flowing delivery as well as async iteration.
+           const flowing=sessionOf('flowing')
+           const data=Buffer.alloc(32768,1)
+           let received=0
+           const done=new Promise((resolve,reject)=>{flowing.stream.on('data',c=>received+=c.length);flowing.stream.on('end',resolve);flowing.stream.on('error',reject)})
+           const sent=clientOf(flowing,Readable.from([data,data])).run()
+           await Promise.all([done,sent])
+           assert.equal(received,65536)
+           assert.equal(server.getStats().globalReserveUsedBytes,0)
            for(const n of [8,32,64])await benchmark(n)
            console.log('PASS concurrent byte integrity and cleanup')
           }finally{
