@@ -139,6 +139,11 @@ export class StreamTransportParser {
         }
         this.chunks.push(chunk);
         this.bufferedBytes += chunk.length;
+        this.resume();
+    }
+    resume() {
+        if (this.errored || this.bufferedBytes === 0)
+            return;
         try {
             if (!this.handshakeCompleted) {
                 if (this.bufferedBytes >= 4) {
@@ -181,6 +186,8 @@ export class StreamTransportParser {
                     this._fail(new StreamProtocolError('END record must have length 0'));
                     return;
                 }
+                if (this.callbacks.canAcceptRecord?.(recordType, payloadLength) === false)
+                    return;
                 if (this.bufferedBytes < STREAM_RECORD_HEADER_SIZE + payloadLength) {
                     return;
                 }
@@ -355,6 +362,7 @@ export class StreamReserveBuffer extends Readable {
     queue = [];
     queuedBytes = 0;
     accountedReserveBytes = 0;
+    deferredRecordBytes = 0;
     wantsRead = false;
     transportPaused = false;
     pausedAt = 0;
@@ -406,6 +414,20 @@ export class StreamReserveBuffer extends Readable {
     }
     get isTransportPaused() {
         return this.transportPaused;
+    }
+    canAcceptRecord(bytes) {
+        if (this.destroyed || this.ended || this.eofSignaled)
+            return false;
+        if (this.transportPaused)
+            return false;
+        const budget = this.globalBudget;
+        // An oversized record may proceed alone so a small budget cannot deadlock.
+        if (budget && budget.usedBytes > 0 && !budget.canAllocate(bytes)) {
+            this.deferredRecordBytes = bytes;
+            this._pauseTransport(true);
+            return false;
+        }
+        return true;
     }
     enqueueChunk(chunk) {
         if (this.destroyed || this.ended || this.eofSignaled)
@@ -552,11 +574,14 @@ export class StreamReserveBuffer extends Readable {
             return;
         if (this.currentReserveBytes > this.watermarks.lowWatermark)
             return;
-        if (this.globalBudget && !this.globalBudget.canAllocate(16 * 1024)) {
+        if (this.globalBudget &&
+            this.globalBudget.usedBytes > 0 &&
+            !this.globalBudget.canAllocate(this.deferredRecordBytes || 16 * 1024)) {
             this.globalBudget.onSpaceAvailable(this.budgetWaiter);
             return;
         }
         this.globalBudget?.removeWaiter(this.budgetWaiter);
+        this.deferredRecordBytes = 0;
         this.transportPaused = false;
         if (this.pausedAt > 0) {
             this.backpressureWaitMs += performance.now() - this.pausedAt;
@@ -824,6 +849,7 @@ export class StreamTransportServer {
     processExitListener;
     server = null;
     activeSockets = new Set();
+    resumeParsers = new WeakMap();
     completedMetricsHistory = new Map();
     isClosed = false;
     exitHookRegistered = false;
@@ -922,8 +948,15 @@ export class StreamTransportServer {
             },
             onResumeTransport: () => {
                 const sock = activeRegistration?.socket;
-                if (sock && !sock.destroyed)
-                    sock.resume();
+                if (!sock || sock.destroyed)
+                    return;
+                queueMicrotask(() => {
+                    if (sock.destroyed || activeRegistration?.socket !== sock || reserveBuffer.isTransportPaused)
+                        return;
+                    this.resumeParsers.get(sock)?.();
+                    if (!sock.destroyed && activeRegistration?.socket === sock && !reserveBuffer.isTransportPaused)
+                        sock.resume();
+                });
             },
             onPlayerClose: () => {
                 if (cancelledByPlayer)
@@ -1063,6 +1096,8 @@ export class StreamTransportServer {
                 }
                 return true;
             },
+            canAcceptRecord: (type, payloadLength) => type !== StreamRecordType.DATA ||
+                Boolean(registration?.reserveStream.canAcceptRecord(payloadLength)),
             onRecord: (record) => {
                 if (!registration) {
                     this.rejectedConnections++;
@@ -1119,6 +1154,7 @@ export class StreamTransportServer {
                 socket.destroy();
             }
         }, this.maxRecordPayloadBytes);
+        this.resumeParsers.set(socket, () => parser.resume());
         socket.on('data', (chunk) => parser.push(chunk));
         socket.on('error', (err) => {
             clearHandshakeTimer();
@@ -1135,6 +1171,7 @@ export class StreamTransportServer {
         socket.on('close', () => {
             clearHandshakeTimer();
             this.activeSockets.delete(socket);
+            this.resumeParsers.delete(socket);
             parser.reset();
             if (registration && !terminalHandled) {
                 if (registration.state !== 'cancelled' &&
