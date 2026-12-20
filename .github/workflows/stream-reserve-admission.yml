@@ -87,7 +87,8 @@ jobs:
            }))
            assert.equal(results.reduce((a,b)=>a+b,0),n*chunkBytes)
            await waitFor(()=>server.getStats().activeRegistrations===0 && server.getStats().globalReserveUsedBytes===0,'pressure cleanup')
-           console.log('PASS deferred stream integrity and cleanup')
+           await waitFor(()=>server.getStats().activeSockets===0,'pressure socket cleanup')
+           console.log('PASS deferred stream integrity and cleanup; activeSockets='+server.getStats().activeSockets)
           }
           async function oversized(){
            const small=new StreamTransportServer({socketPath:join(dir,'small.sock'),runtimeDir:dir,globalReserveBudgetBytes:65536})
@@ -115,7 +116,8 @@ jobs:
              }))
              assert.equal(small.getStats().globalReserveUsedBytes,0)
              assert.equal(small.getStats().activeRegistrations,0)
-             console.log('PASS oversized record progress and cleanup')
+             await waitFor(()=>small.getStats().activeSockets===0,'oversized socket cleanup')
+             console.log('PASS oversized record progress and cleanup; activeSockets='+small.getStats().activeSockets)
            }finally{for(const {session} of list)if(!session.stream.destroyed)session.cancel();await small.stop()}
           }
           async function truncatedEOF(){
@@ -128,7 +130,8 @@ jobs:
            assert.match(err.message,/Unexpected disconnect before END/)
            await waitFor(()=>server.getStats().activeRegistrations===0&&server.getStats().globalReserveUsedBytes===0,'truncated EOF cleanup')
            socket.destroy()
-           console.log('PASS truncated EOF reports error and cleans up')
+           await waitFor(()=>server.getStats().activeSockets===0,'truncated socket cleanup')
+           console.log('PASS truncated EOF reports error and cleans up; activeSockets='+server.getStats().activeSockets)
           }
           async function benchmark(n){
            global.gc?.()
@@ -174,6 +177,8 @@ jobs:
              const after=server.getStats()
              console.log('benchmark:',JSON.stringify({streams:n,dataMiB:mib(received),wallMs:+elapsed.toFixed(1),cpuMs:+cpuMs.toFixed(1),cpuOneCorePercent:+(cpuMs/elapsed*100).toFixed(1),rssBaselineMiB:mib(before.rss),rssPeakMiB:mib(peak.rss),heapPeakMiB:mib(peak.heap),externalPeakMiB:mib(peak.external),arrayBuffersPeakMiB:mib(peak.arrayBuffers),reservePeakMiB:mib(peak.reserve),reportedBudgetPeakMiB:mib(peak.budget),eventLoopP95Ms:+(lag.percentile(95)/1e6).toFixed(2),remainingRegistrations:after.activeRegistrations,remainingBudget:after.globalReserveUsedBytes}))
              assert.equal(after.activeRegistrations,0);assert.equal(after.globalReserveUsedBytes,0)
+             await waitFor(()=>server.getStats().activeSockets===0,'benchmark socket cleanup '+n)
+             console.log('PASS socket cleanup for '+n+' streams; activeSockets='+server.getStats().activeSockets)
              sessions.length=0
            }finally{clearInterval(tick);lag.disable()}
           }
