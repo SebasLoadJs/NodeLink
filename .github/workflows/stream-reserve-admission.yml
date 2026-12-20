@@ -12,7 +12,7 @@ jobs:
             ref: 991f0f531a7cfa41ac278b09bf33376fd1b2914f
             bug: '1'
           - version: admission
-            ref: d94e73d8119723d313930a0fd2304f4b06f3f1b1
+            ref: f8ee438669adf64793bbb1080a2bff7baa1cd700
             bug: '0'
     name: admission-${{ matrix.version }}
     steps:
@@ -38,9 +38,10 @@ jobs:
           import { tmpdir } from 'node:os'
           import { join } from 'node:path'
           import { PassThrough,Readable } from 'node:stream'
+          import { createConnection } from 'node:net'
           import { createHash } from 'node:crypto'
           import { performance,monitorEventLoopDelay } from 'node:perf_hooks'
-          import { StreamTransportServer,StreamTransportClient } from './dist/src/playback/streamTransport.js'
+          import { StreamTransportServer,StreamTransportClient,encodeHandshake,encodeRecordHeader,StreamRecordType } from './dist/src/playback/streamTransport.js'
           const sleep=ms=>new Promise(r=>setTimeout(r,ms))
           const mib=b=>+(b/1048576).toFixed(3)
           async function waitFor(fn,name,limit=6000){
@@ -117,6 +118,18 @@ jobs:
              console.log('PASS oversized record progress and cleanup')
            }finally{for(const {session} of list)if(!session.stream.destroyed)session.cancel();await small.stop()}
           }
+          async function truncatedEOF(){
+           const s=sessionOf('truncated-EOF')
+           const socket=createConnection(s.socketPath)
+           socket.on('error',()=>{})
+           const error=new Promise(resolve=>s.stream.once('error',resolve))
+           socket.end(Buffer.concat([encodeHandshake(s.streamIdBytes,s.securityTokenBytes),encodeRecordHeader(StreamRecordType.DATA,1024),Buffer.alloc(32)]))
+           const err=await error
+           assert.match(err.message,/Unexpected disconnect before END/)
+           await waitFor(()=>server.getStats().activeRegistrations===0&&server.getStats().globalReserveUsedBytes===0,'truncated EOF cleanup')
+           socket.destroy()
+           console.log('PASS truncated EOF reports error and cleans up')
+          }
           async function benchmark(n){
            global.gc?.()
            await sleep(30)
@@ -170,6 +183,7 @@ jobs:
            await pressure()
            sessions.length=0
            await oversized()
+           await truncatedEOF()
            for(const n of [8,32,64])await benchmark(n)
            console.log('PASS concurrent byte integrity and cleanup')
           }finally{
