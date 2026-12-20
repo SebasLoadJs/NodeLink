@@ -498,6 +498,7 @@ export class StreamReserveBuffer extends Readable {
 
   private queue: Buffer[] = []
   private queuedBytes = 0
+  private accountedReserveBytes = 0
   private wantsRead = false
   private transportPaused = false
   private pausedAt = 0
@@ -572,13 +573,12 @@ export class StreamReserveBuffer extends Readable {
 
     this.queue.push(chunk)
     this.queuedBytes += chunk.length
-    const withinGlobal = this.globalBudget
-      ? this.globalBudget.allocate(chunk.length)
-      : true
+    this._syncGlobalReserve()
 
     if (this.wantsRead) {
       this._drainToConsumer()
     }
+    const withinGlobal = this._syncGlobalReserve()
     this._sampleReserveOccupancy()
 
     if (
@@ -604,7 +604,6 @@ export class StreamReserveBuffer extends Readable {
   ): void {
     if (options?.isProtocolError) this.protocolErrors++
     if (options?.isUnexpectedDisconnect) this.unexpectedDisconnects++
-    this._releaseAllQueuedBytes()
     if (!this.destroyed) {
       if (this.listenerCount('error') > 0) {
         this.destroy(error)
@@ -668,6 +667,7 @@ export class StreamReserveBuffer extends Readable {
   public override read(size?: number): Buffer | null {
     const chunk = super.read(size) as Buffer | null
     if (chunk !== null) {
+      this._syncGlobalReserve()
       this._maybeResumeTransport()
     }
     return chunk
@@ -688,7 +688,7 @@ export class StreamReserveBuffer extends Readable {
       this.transportPaused = false
     }
     this.globalBudget?.removeWaiter(this.budgetWaiter)
-    this._releaseAllQueuedBytes()
+    this._releaseAllReserveBytes()
     if (!this.ended && !this.closedByPlayer) {
       this.closedByPlayer = true
       this.onPlayerClose?.()
@@ -701,12 +701,12 @@ export class StreamReserveBuffer extends Readable {
       const chunk = this.queue.shift()
       if (!chunk) break
       this.queuedBytes = Math.max(0, this.queuedBytes - chunk.length)
-      this.globalBudget?.release(chunk.length)
       this.bytesConsumed += chunk.length
       if (!this.push(chunk)) {
         this.wantsRead = false
       }
     }
+    this._syncGlobalReserve()
     if (this.hasReceivedFirstChunk) this._sampleReserveOccupancy()
     this._maybeResumeTransport()
 
@@ -757,12 +757,24 @@ export class StreamReserveBuffer extends Readable {
     this.reserveSampleCount++
   }
 
-  private _releaseAllQueuedBytes(): void {
-    if (this.queuedBytes > 0) {
-      this.globalBudget?.release(this.queuedBytes)
-      this.queuedBytes = 0
-    }
+  // Bytes remain reserved while buffered by Readable, not only in queue.
+  private _syncGlobalReserve(): boolean {
+    const budget = this.globalBudget
+    if (!budget) return true
+    const current = this.destroyed ? 0 : this.currentReserveBytes
+    const delta = current - this.accountedReserveBytes
+    this.accountedReserveBytes = current
+    if (delta > 0) budget.allocate(delta)
+    else if (delta < 0) budget.release(-delta)
+    return budget.usedBytes < budget.limitBytes
+  }
+
+  private _releaseAllReserveBytes(): void {
+    const accounted = this.accountedReserveBytes
+    this.accountedReserveBytes = 0
+    this.queuedBytes = 0
     this.queue = []
+    this.globalBudget?.release(accounted)
   }
 }
 

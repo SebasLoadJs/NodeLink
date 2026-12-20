@@ -354,6 +354,7 @@ export class StreamReserveBuffer extends Readable {
     budgetWaiter;
     queue = [];
     queuedBytes = 0;
+    accountedReserveBytes = 0;
     wantsRead = false;
     transportPaused = false;
     pausedAt = 0;
@@ -416,12 +417,11 @@ export class StreamReserveBuffer extends Readable {
         this.hasReceivedFirstChunk = true;
         this.queue.push(chunk);
         this.queuedBytes += chunk.length;
-        const withinGlobal = this.globalBudget
-            ? this.globalBudget.allocate(chunk.length)
-            : true;
+        this._syncGlobalReserve();
         if (this.wantsRead) {
             this._drainToConsumer();
         }
+        const withinGlobal = this._syncGlobalReserve();
         this._sampleReserveOccupancy();
         if (this.currentReserveBytes >= this.watermarks.highWatermark ||
             !withinGlobal) {
@@ -442,7 +442,6 @@ export class StreamReserveBuffer extends Readable {
             this.protocolErrors++;
         if (options?.isUnexpectedDisconnect)
             this.unexpectedDisconnects++;
-        this._releaseAllQueuedBytes();
         if (!this.destroyed) {
             if (this.listenerCount('error') > 0) {
                 this.destroy(error);
@@ -491,6 +490,7 @@ export class StreamReserveBuffer extends Readable {
     read(size) {
         const chunk = super.read(size);
         if (chunk !== null) {
+            this._syncGlobalReserve();
             this._maybeResumeTransport();
         }
         return chunk;
@@ -506,7 +506,7 @@ export class StreamReserveBuffer extends Readable {
             this.transportPaused = false;
         }
         this.globalBudget?.removeWaiter(this.budgetWaiter);
-        this._releaseAllQueuedBytes();
+        this._releaseAllReserveBytes();
         if (!this.ended && !this.closedByPlayer) {
             this.closedByPlayer = true;
             this.onPlayerClose?.();
@@ -519,12 +519,12 @@ export class StreamReserveBuffer extends Readable {
             if (!chunk)
                 break;
             this.queuedBytes = Math.max(0, this.queuedBytes - chunk.length);
-            this.globalBudget?.release(chunk.length);
             this.bytesConsumed += chunk.length;
             if (!this.push(chunk)) {
                 this.wantsRead = false;
             }
         }
+        this._syncGlobalReserve();
         if (this.hasReceivedFirstChunk)
             this._sampleReserveOccupancy();
         this._maybeResumeTransport();
@@ -574,12 +574,26 @@ export class StreamReserveBuffer extends Readable {
         this.reserveSampleSum += current;
         this.reserveSampleCount++;
     }
-    _releaseAllQueuedBytes() {
-        if (this.queuedBytes > 0) {
-            this.globalBudget?.release(this.queuedBytes);
-            this.queuedBytes = 0;
-        }
+    // Bytes remain reserved while buffered by Readable, not only in queue.
+    _syncGlobalReserve() {
+        const budget = this.globalBudget;
+        if (!budget)
+            return true;
+        const current = this.destroyed ? 0 : this.currentReserveBytes;
+        const delta = current - this.accountedReserveBytes;
+        this.accountedReserveBytes = current;
+        if (delta > 0)
+            budget.allocate(delta);
+        else if (delta < 0)
+            budget.release(-delta);
+        return budget.usedBytes < budget.limitBytes;
+    }
+    _releaseAllReserveBytes() {
+        const accounted = this.accountedReserveBytes;
+        this.accountedReserveBytes = 0;
+        this.queuedBytes = 0;
         this.queue = [];
+        this.globalBudget?.release(accounted);
     }
 }
 export const DEFAULT_STREAM_AUTH_TIMEOUT_MS = 10_000;
