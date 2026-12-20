@@ -187,6 +187,7 @@ export class StreamTransportParser {
   private handshakeCompleted = false
   private terminalRecordReceived = false
   private errored = false
+  private admissionBlocked = false
 
   constructor(
     callbacks: StreamTransportParserCallbacks,
@@ -210,7 +211,12 @@ export class StreamTransportParser {
     this.resume()
   }
 
+  public get isAdmissionBlocked(): boolean {
+    return this.admissionBlocked
+  }
+
   public resume(): void {
+    this.admissionBlocked = false
     if (this.errored || this.bufferedBytes === 0) return
     try {
       if (!this.handshakeCompleted) {
@@ -276,7 +282,10 @@ export class StreamTransportParser {
 
         if (
           this.callbacks.canAcceptRecord?.(recordType, payloadLength) === false
-        ) return
+        ) {
+          this.admissionBlocked = true
+          return
+        }
 
         if (this.bufferedBytes < STREAM_RECORD_HEADER_SIZE + payloadLength) {
           return
@@ -318,6 +327,7 @@ export class StreamTransportParser {
   }
 
   public reset(): void {
+    this.admissionBlocked = false
     this.chunks = []
     this.bufferedBytes = 0
   }
@@ -1189,7 +1199,7 @@ export class StreamTransportServer {
 
     this._registerExitHook()
 
-    this.server = net.createServer({ allowHalfOpen: false }, (socket) => {
+    this.server = net.createServer({ allowHalfOpen: true }, (socket) => {
       this._handleConnection(socket)
     })
 
@@ -1361,6 +1371,7 @@ export class StreamTransportServer {
     this.activeSockets.add(socket)
     let registration: StreamRegistration | null = null
     let terminalHandled = false
+    let peerEnded = false
     let handshakeTimer: NodeJS.Timeout | null = setTimeout(() => {
       handshakeTimer = null
       if (!registration) {
@@ -1497,8 +1508,20 @@ export class StreamTransportServer {
       this.maxRecordPayloadBytes
     )
 
-    this.resumeParsers.set(socket, () => parser.resume())
+    // A producer can half-close while its terminal record is waiting for reserve.
+    // Only treat EOF as unexpected once the parser has no deferred admission.
+    const finishPeerEnd = () => {
+      if (peerEnded && !terminalHandled && !parser.isAdmissionBlocked && !socket.destroyed) socket.destroy()
+    }
+    this.resumeParsers.set(socket, () => {
+      parser.resume()
+      finishPeerEnd()
+    })
     socket.on('data', (chunk: Buffer) => parser.push(chunk))
+    socket.on('end', () => {
+      peerEnded = true
+      finishPeerEnd()
+    })
     socket.on('error', (err: Error) => {
       clearHandshakeTimer()
       if (registration && !terminalHandled) {

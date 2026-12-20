@@ -126,6 +126,7 @@ export class StreamTransportParser {
     handshakeCompleted = false;
     terminalRecordReceived = false;
     errored = false;
+    admissionBlocked = false;
     constructor(callbacks, maxPayloadBytes = DEFAULT_MAX_RECORD_PAYLOAD_BYTES) {
         this.callbacks = callbacks;
         this.maxPayloadBytes = maxPayloadBytes;
@@ -141,7 +142,11 @@ export class StreamTransportParser {
         this.bufferedBytes += chunk.length;
         this.resume();
     }
+    get isAdmissionBlocked() {
+        return this.admissionBlocked;
+    }
     resume() {
+        this.admissionBlocked = false;
         if (this.errored || this.bufferedBytes === 0)
             return;
         try {
@@ -186,8 +191,10 @@ export class StreamTransportParser {
                     this._fail(new StreamProtocolError('END record must have length 0'));
                     return;
                 }
-                if (this.callbacks.canAcceptRecord?.(recordType, payloadLength) === false)
+                if (this.callbacks.canAcceptRecord?.(recordType, payloadLength) === false) {
+                    this.admissionBlocked = true;
                     return;
+                }
                 if (this.bufferedBytes < STREAM_RECORD_HEADER_SIZE + payloadLength) {
                     return;
                 }
@@ -221,6 +228,7 @@ export class StreamTransportParser {
         }
     }
     reset() {
+        this.admissionBlocked = false;
         this.chunks = [];
         this.bufferedBytes = 0;
     }
@@ -898,7 +906,7 @@ export class StreamTransportServer {
             catch { }
         }
         this._registerExitHook();
-        this.server = net.createServer({ allowHalfOpen: false }, (socket) => {
+        this.server = net.createServer({ allowHalfOpen: true }, (socket) => {
             this._handleConnection(socket);
         });
         await new Promise((resolve, reject) => {
@@ -1055,6 +1063,7 @@ export class StreamTransportServer {
         this.activeSockets.add(socket);
         let registration = null;
         let terminalHandled = false;
+        let peerEnded = false;
         let handshakeTimer = setTimeout(() => {
             handshakeTimer = null;
             if (!registration) {
@@ -1154,8 +1163,21 @@ export class StreamTransportServer {
                 socket.destroy();
             }
         }, this.maxRecordPayloadBytes);
-        this.resumeParsers.set(socket, () => parser.resume());
+        // A producer can half-close while its terminal record is waiting for reserve.
+        // Only treat EOF as unexpected once the parser has no deferred admission.
+        const finishPeerEnd = () => {
+            if (peerEnded && !terminalHandled && !parser.isAdmissionBlocked && !socket.destroyed)
+                socket.destroy();
+        };
+        this.resumeParsers.set(socket, () => {
+            parser.resume();
+            finishPeerEnd();
+        });
         socket.on('data', (chunk) => parser.push(chunk));
+        socket.on('end', () => {
+            peerEnded = true;
+            finishPeerEnd();
+        });
         socket.on('error', (err) => {
             clearHandshakeTimer();
             if (registration && !terminalHandled) {
