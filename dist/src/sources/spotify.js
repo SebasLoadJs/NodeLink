@@ -672,6 +672,96 @@ export default class SpotifySource {
         }
         return bn.toString(16).padStart(32, '0');
     }
+    /** Normalizes catalog metadata already present in Spotify responses. */
+    _buildTrackMedia(item, isrc) {
+        const record = (value) => value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+        const str = (value) => typeof value === 'string' && value.trim() ? value.trim() : undefined;
+        const id = (value, kind) => {
+            const raw = str(value.id);
+            if (raw && /^[A-Za-z0-9]+$/.test(raw))
+                return raw;
+            return str(value.uri)?.match(new RegExp('^spotify:' + kind + ':([A-Za-z0-9]+)$'))?.[1];
+        };
+        const images = (value) => {
+            const result = new Set();
+            if (!Array.isArray(value))
+                return [];
+            for (const entry of value.slice(0, 100)) {
+                const raw = str(record(entry).url);
+                if (!raw)
+                    continue;
+                try {
+                    const url = new URL(raw);
+                    if (url.protocol === 'https:' && !url.username && !url.password)
+                        result.add(raw);
+                }
+                catch { }
+            }
+            return [...result].map((url) => ({ url }));
+        };
+        const raw = record(item);
+        const listed = Array.isArray(raw.artists) ? raw.artists : record(raw.artists).items;
+        const primary = record(raw.firstArtist).items;
+        const secondary = record(raw.otherArtists).items;
+        const entries = Array.isArray(listed) && listed.length
+            ? listed
+            : [...(Array.isArray(primary) ? primary : []), ...(Array.isArray(secondary) ? secondary : [])];
+        const artists = entries.slice(0, 100).flatMap((entry) => {
+            const artist = record(entry);
+            const name = str(record(artist.profile).name) ?? str(artist.name);
+            if (!name)
+                return [];
+            const artistId = id(artist, 'artist');
+            const artwork = images(artist.images ?? record(record(artist.visuals).avatarImage).sources);
+            return [{
+                    name,
+                    ...(artistId ? { id: artistId, url: 'https://open.spotify.com/artist/' + artistId } : {}),
+                    ...(artwork.length ? { artwork } : {})
+                }];
+        });
+        const album = record(raw.albumOfTrack ?? raw.album);
+        const albumId = id(album, 'album');
+        const albumName = str(album.name);
+        const artwork = images(record(album.coverArt).sources ?? album.images);
+        const releaseDate = str(album.release_date ?? record(album.date).isoString);
+        const normalizedIsrc = this._normalizeIsrc(isrc);
+        return {
+            provider: 'spotify',
+            artists,
+            ...(albumName || albumId || artwork.length || releaseDate ? {
+                album: {
+                    ...(albumName ? { name: albumName } : {}),
+                    ...(albumId ? { id: albumId, url: 'https://open.spotify.com/album/' + albumId } : {}),
+                    ...(artwork.length ? { artwork } : {}),
+                    ...(releaseDate ? { releaseDate } : {})
+                }
+            } : {}),
+            ...(normalizedIsrc
+                ? { identifiers: { isrc: normalizedIsrc } } : {})
+        };
+    }
+    _normalizeIsrc(value) {
+        if (typeof value !== 'string')
+            return undefined;
+        const normalized = value.trim().replace(/-/g, '').toUpperCase();
+        return /^[A-Z]{2}[A-Z0-9]{3}[0-9]{7}$/.test(normalized)
+            ? normalized
+            : undefined;
+    }
+    _applyResolvedIsrc(track, value) {
+        const isrc = this._normalizeIsrc(value);
+        if (!isrc)
+            return;
+        track.info.isrc = isrc;
+        track.encoded = encodeTrack({ ...track.info, details: [] });
+        const media = track.pluginInfo.media;
+        if (media && typeof media === 'object' && !Array.isArray(media)) {
+            track.pluginInfo.media = {
+                ...media,
+                identifiers: { isrc }
+            };
+        }
+    }
     /**
      * Normalizes a GraphQL track structure into NodeLink's standard format.
      *
@@ -708,7 +798,7 @@ export default class SpotifySource {
         return {
             encoded: encodeTrack({ ...info, details: [] }),
             info,
-            pluginInfo: {}
+            pluginInfo: { media: this._buildTrackMedia(item, info.isrc) }
         };
     }
     /**
@@ -741,7 +831,7 @@ export default class SpotifySource {
         return {
             encoded: encodeTrack({ ...info, details: [] }),
             info,
-            pluginInfo: {}
+            pluginInfo: { media: this._buildTrackMedia(item, info.isrc) }
         };
     }
     /**
@@ -784,10 +874,7 @@ export default class SpotifySource {
                         if (type === 'track' && first && !first.info.isrc) {
                             const meta = await this._fetchTrackMetadata(first.info.identifier);
                             const isrc = meta?.external_id?.find((e) => e.type === 'isrc')?.id;
-                            if (isrc) {
-                                first.info.isrc = isrc;
-                                first.encoded = encodeTrack({ ...first.info, details: [] });
-                            }
+                            this._applyResolvedIsrc(first, isrc);
                         }
                         return { loadType: 'search', data: results };
                     }
@@ -1083,10 +1170,8 @@ export default class SpotifySource {
                     if (!track.info.isrc) {
                         tasks.push(this._fetchTrackMetadata(id)
                             .then((meta) => {
-                            if (meta?.external_id?.[0]?.id) {
-                                track.info.isrc = meta.external_id[0].id;
-                                track.encoded = encodeTrack({ ...track.info, details: [] });
-                            }
+                            const isrc = meta?.external_id?.find((entry) => entry.type === 'isrc')?.id;
+                            this._applyResolvedIsrc(track, isrc);
                         })
                             .catch(() => { }));
                     }
