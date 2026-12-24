@@ -147,7 +147,12 @@ export class HLSServer {
             liveCurrentSeq: 0,
             destroyed: false,
             destroy: () => {
+                if (newSession.destroyed)
+                    return;
                 newSession.destroyed = true;
+                const error = new Error('HLS session destroyed');
+                for (const reject of newSession.pendingRejecters.values())
+                    reject(error);
                 newSession.feeder?.destroy();
                 newSession.feeder = null;
                 newSession.segments.clear();
@@ -183,6 +188,8 @@ export class HLSServer {
      * @returns Promise resolving to the segment Buffer.
      */
     async getMediaSegment(session, segmentIndex, runtime) {
+        if (session.destroyed)
+            throw new Error('HLS session destroyed');
         session.lastAccessedAt = Date.now();
         session.lastRequestedSegment = Math.max(session.lastRequestedSegment, segmentIndex);
         const cached = session.segments.get(segmentIndex);
@@ -203,7 +210,7 @@ export class HLSServer {
             rejectPromise = reject;
         });
         const timeoutId = setTimeout(() => {
-            if (session.pendingSegments.has(segmentIndex)) {
+            if (session.pendingSegments.get(segmentIndex) === promise) {
                 session.pendingSegments.delete(segmentIndex);
                 session.pendingResolvers.delete(segmentIndex);
                 session.pendingRejecters.delete(segmentIndex);
@@ -220,34 +227,51 @@ export class HLSServer {
             clearTimeout(timeoutId);
             rejectPromise(err);
         });
-        if (session.feederStarting) {
-            try {
-                await session.feederStarting;
-            }
-            catch { }
-        }
-        const nowCached = session.segments.get(segmentIndex);
-        if (nowCached) {
+        // Return the pending promise immediately; feeder startup must not delay its
+        // timeout or keep it unobserved if the session is destroyed.
+        const isPending = () => session.pendingSegments.get(segmentIndex) === promise;
+        const clearPending = () => {
             session.pendingSegments.delete(segmentIndex);
             session.pendingResolvers.delete(segmentIndex);
             session.pendingRejecters.delete(segmentIndex);
             clearTimeout(timeoutId);
-            return nowCached;
-        }
-        const feeder = session.feeder;
-        const needsNewFeeder = !feeder ||
-            feeder.ended ||
-            segmentIndex < feeder.startSegment ||
-            segmentIndex > feeder.nextSegment + 5;
-        if (needsNewFeeder) {
-            session.feederStarting = this.startFeeder(session, segmentIndex, runtime).finally(() => {
-                session.feederStarting = null;
-            });
-            await session.feederStarting;
-        }
-        else if (feeder.pcmStream?.isPaused?.()) {
-            feeder.pcmStream.resume();
-        }
+        };
+        void (async () => {
+            while (session.feederStarting)
+                await session.feederStarting;
+            if (session.destroyed || !isPending())
+                return;
+            const nowCached = session.segments.get(segmentIndex);
+            if (nowCached) {
+                clearPending();
+                resolvePromise(nowCached);
+                return;
+            }
+            const feeder = session.feeder;
+            const needsNewFeeder = !feeder ||
+                feeder.ended ||
+                segmentIndex < feeder.startSegment ||
+                segmentIndex > feeder.nextSegment + 5;
+            if (needsNewFeeder) {
+                const starting = this.startFeeder(session, segmentIndex, runtime);
+                session.feederStarting = starting;
+                try {
+                    await starting;
+                }
+                finally {
+                    if (session.feederStarting === starting)
+                        session.feederStarting = null;
+                }
+            }
+            else if (feeder.pcmStream?.isPaused?.()) {
+                feeder.pcmStream.resume();
+            }
+        })().catch((error) => {
+            if (!isPending())
+                return;
+            clearPending();
+            rejectPromise(error instanceof Error ? error : new Error(String(error)));
+        });
         return promise;
     }
     /**
@@ -360,6 +384,11 @@ export class HLSServer {
             throw new Error(urlResult.exception?.message || 'Failed to resolve track URL for HLS');
         }
         const { pcmStream, fetchedStream } = await this.createPCMStream(session, startSegment, startTimeMs, urlResult, runtime);
+        if (session.destroyed) {
+            pcmStream.destroy();
+            fetchedStream?.destroy();
+            return;
+        }
         const { options } = runtime;
         const encoder = new OpusEncoder({
             rate: 48000,
