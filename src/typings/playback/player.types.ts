@@ -585,7 +585,9 @@ export type CreateAudioResource = (
     | import('../../playback/processing/audioContract.ts').AudioProcessingMode
     | null,
   float32PCMOutput?: boolean,
-  directHttpUrl?: string
+  directHttpUrl?: string,
+  webmSeekTimeMs?: number | null,
+  decodedPcmSeekMs?: number
 ) => AudioResource
 
 /**

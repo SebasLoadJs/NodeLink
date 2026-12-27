@@ -1061,6 +1061,21 @@ export class Player {
             url: resolvedUrlData.url
         });
         const extraData = additionalData;
+        // Do not decode an entire prefix for speculative/background analysis.
+        const exactDeezerSeek = track.sourceName === 'deezer' && !isAuxiliaryResource;
+        const requestedStart = extraData.startTime ?? 0;
+        if (exactDeezerSeek &&
+            (typeof requestedStart !== 'number' ||
+                !Number.isFinite(requestedStart) ||
+                requestedStart < 0 ||
+                !Number.isSafeInteger(Math.round(requestedStart * 48)))) {
+            return { exception: { message: 'Invalid decoded PCM seek position' } };
+        }
+        const decodedPcmSeekMs = exactDeezerSeek ? requestedStart : 0;
+        if (decodedPcmSeekMs > 0) {
+            extraData.startTime = 0;
+            extraData.position = 0;
+        }
         if (resolvedUrlData.format &&
             typeof resolvedUrlData.format === 'string' &&
             !extraData.__resolvedFormat) {
@@ -1191,8 +1206,22 @@ export class Player {
         const effectiveFloat32Output = !isVolProtectedSupport
             ? false
             : float32PCMOutput;
-        const resource = audioResourceFactory(this.guildId, streamForResource, fetched.type || resolvedUrlData.format, this.nodelink, this.filters, returnPCM ? 1 : this.volumePercent / 100, returnPCM || !isVolProtectedSupport ? null : this.audioMixer, returnPCM, returnPCM ? false : this.loudnessNormalizer, !returnPCM && this._getCrossfadeConfig() !== null, effectiveProcessingMode, effectiveFloat32Output, track.sourceName === 'http' ? resolvedUrlData.url : undefined);
-        return { stream: resource };
+        try {
+            const resource = audioResourceFactory(this.guildId, streamForResource, fetched.type || resolvedUrlData.format, this.nodelink, this.filters, returnPCM ? 1 : this.volumePercent / 100, returnPCM || !isVolProtectedSupport ? null : this.audioMixer, returnPCM, returnPCM ? false : this.loudnessNormalizer, !returnPCM && this._getCrossfadeConfig() !== null, effectiveProcessingMode, effectiveFloat32Output, track.sourceName === 'http' ? resolvedUrlData.url : undefined, undefined, decodedPcmSeekMs);
+            return { stream: resource };
+        }
+        catch (error) {
+            if (decodedPcmSeekMs === 0)
+                throw error;
+            streamForResource.destroy();
+            if (!fetchedStream.destroyed)
+                fetchedStream.destroy();
+            return {
+                exception: {
+                    message: error instanceof Error ? error.message : String(error)
+                }
+            };
+        }
     }
     /**
      * Reports each uninterrupted gap in playback progress once.
@@ -1752,7 +1781,8 @@ export class Player {
         const streamFormat = typeof this.streamInfo?.format === 'string'
             ? this.streamInfo.format.toLowerCase()
             : '';
-        if (streamFormat.includes('flac')) {
+        const seekSource = this.streamInfo?.newTrack?.info?.sourceName ?? this.track.info.sourceName;
+        if (streamFormat.includes('flac') && seekSource !== 'deezer') {
             logger('warn', 'Player', `Seeking not supported for FLAC stream on guild ${this.guildId}`);
             return false;
         }
@@ -1763,7 +1793,7 @@ export class Player {
             logger('debug', 'Player', 'Ignoring seek to 0 as track has just started.');
             return false;
         }
-        if (seekPosition < 0 ||
+        if (!Number.isFinite(seekPosition) || seekPosition < 0 ||
             (this.track.info.length > 0 && seekPosition > this.track.info.length))
             return false;
         this._cancelPlaybackOpening();
