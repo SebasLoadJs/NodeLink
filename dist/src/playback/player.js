@@ -3632,18 +3632,12 @@ export class Player {
             this.isPaused) {
             return false;
         }
-        let total = this.track.endTime && this.track.endTime > 0
+        const total = this.track.endTime && this.track.endTime > 0
             ? this.track.endTime
             : this.track.info.length;
         if (!Number.isFinite(total) || total <= 0)
             return false;
-        const cachedProfile = TransitionProfileCache.get(this.track.info.identifier);
-        if (cachedProfile?.outroProfile?.naturalOutroPointMs &&
-            cachedProfile.outroProfile.naturalOutroPointMs > 0 &&
-            cachedProfile.outroProfile.naturalOutroPointMs < total &&
-            !(this.track.endTime && this.track.endTime > 0)) {
-            total = cachedProfile.outroProfile.naturalOutroPointMs;
-        }
+        // Outro analysis guides the mix, but an estimated decay point is not a media end.
         const currentPosition = _startPosition ?? this._realPosition();
         const remainingMs = Math.max(0, total - currentPosition);
         const crossfadeDurationMs = config.duration || 6000;
@@ -3703,9 +3697,7 @@ export class Player {
             })
                 .then((profile) => {
                 outgoingTailRms = profile?.outroProfile?.sourceEndRms;
-                if (profile?.outroProfile?.naturalOutroPointMs && this.nextResource) {
-                    this._scheduleCrossfade();
-                }
+
             })
                 .catch((error) => {
                 logger('error', 'AutoMix', `Outro analysis failed for ${currentTrack.info.identifier}`, error);
@@ -3765,18 +3757,12 @@ export class Player {
             this.track.info.isStream) {
             return false;
         }
-        let total = this.track.endTime && this.track.endTime > 0
+        const total = this.track.endTime && this.track.endTime > 0
             ? this.track.endTime
             : this.track.info.length;
         if (!Number.isFinite(total) || total <= 0)
             return false;
-        const cachedProfile = TransitionProfileCache.get(this.track.info.identifier);
-        if (cachedProfile?.outroProfile?.naturalOutroPointMs &&
-            cachedProfile.outroProfile.naturalOutroPointMs > 0 &&
-            cachedProfile.outroProfile.naturalOutroPointMs < total &&
-            !(this.track.endTime && this.track.endTime > 0)) {
-            total = cachedProfile.outroProfile.naturalOutroPointMs;
-        }
+        // Outro analysis guides the mix, but an estimated decay point is not a media end.
         const position = startPosition ?? this._realPosition();
         const duration = Math.min(config.duration, Math.max(1, total - position));
         const selectionWindow = getCrossfadeSelectionWindowMs(duration);
