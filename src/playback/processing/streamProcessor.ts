@@ -75,6 +75,7 @@ import {
   ProtectedPcmInput
 } from './ProtectedAudioTransforms.ts'
 import { createAudioRangeReader } from './mp4Ranges.ts'
+import { WavPcmSeek, MAX_WAV_DECODE_SEEK_MS } from './WavPcmSeek.ts'
 
 const AUDIO_CONFIG: AudioConfig = Object.freeze({
   sampleRate: 48000,
@@ -1262,6 +1263,7 @@ class BaseAudioResource {
 }
 
 class SymphoniaDecoderStream extends Transform {
+  private readonly wavSeek: WavPcmSeek
   private decoder: SymphoniaDecoderLike | null
   private readonly codecRegistryHint: string | null
   private flushCallback: TransformCallback | null
@@ -1273,7 +1275,7 @@ class SymphoniaDecoderStream extends Transform {
   private _timeoutId: ReturnType<typeof setTimeout> | null
   private _immediateId: ReturnType<typeof setImmediate> | null
 
-  constructor(options: SymphoniaDecoderStreamOptions = {}) {
+  constructor(options: SymphoniaDecoderStreamOptions = {}, wavSeekMs = 0) {
     const { codecRegistryHint, ...streamOptions } = options
 
     super({
@@ -1282,6 +1284,7 @@ class SymphoniaDecoderStream extends Transform {
       objectMode: false
     })
 
+    this.wavSeek = new WavPcmSeek(wavSeekMs)
     const { SymphoniaDecoder } = getSymphonia()
     this.decoder = new SymphoniaDecoder() as SymphoniaDecoderLike
     this.codecRegistryHint = codecRegistryHint ?? null
@@ -1411,7 +1414,9 @@ class SymphoniaDecoderStream extends Transform {
 
         decodeCount++
         if (result.samples.length === 0) continue
-        if (!this.push(result.samples)) {
+        const samples = this.wavSeek.trim(result)
+        if (samples.length === 0) continue
+        if (!this.push(samples)) {
           this._scheduleDecode(AUDIO_CONSTANTS.decodeIntervalMs)
           return
         }
@@ -1435,6 +1440,12 @@ class SymphoniaDecoderStream extends Transform {
   }
 
   _finishDecode(): void {
+    try {
+      this.wavSeek.finish()
+    } catch (err) {
+      this._failDecode(err)
+      return
+    }
     const callback = this.flushCallback
     this.flushCallback = null
     this.isFinished = true
@@ -1474,8 +1485,7 @@ class SymphoniaDecoderStream extends Transform {
 
       if (!this.decoder.initialize(this.codecRegistryHint)) {
         if ((this.decoder.bufferedBytes ?? 0) === 0) {
-          this._cleanup()
-          callback()
+          this._finishDecode()
           return
         }
         throw new Error('Symphonia init failed: not enough input data')
@@ -2610,7 +2620,8 @@ class StreamAudioResource extends BaseAudioResource {
     float32PCMOutput = false,
     directHttpUrl?: string,
     webmSeekTimeMs?: number | null,
-    sourceDurationMs?: number | null
+    sourceDurationMs?: number | null,
+    wavSeekMs = 0
   ) {
     super(guildId)
 
@@ -2707,7 +2718,8 @@ class StreamAudioResource extends BaseAudioResource {
       resamplingQuality,
       directHttpUrl,
       this.webmSeekTimeMs,
-      this.sourceDurationMs
+      this.sourceDurationMs,
+      wavSeekMs
     )
 
     if (returnPCM) {
@@ -2748,8 +2760,12 @@ class StreamAudioResource extends BaseAudioResource {
     resamplingQuality: string,
     directHttpUrl?: string,
     webmSeekTimeMs?: number | null,
-    webmDurationMs?: number | null
+    webmDurationMs?: number | null,
+    wavSeekMs = 0
   ): Transform {
+    if (wavSeekMs > 0 && normalizedType !== SupportedFormats.WAV) {
+      throw new Error('Decoded WAV seek requires WAV input')
+    }
     if (type === 'pcm') return stream as Transform
 
     switch (normalizedType) {
@@ -2769,7 +2785,7 @@ class StreamAudioResource extends BaseAudioResource {
       case SupportedFormats.OGG_VORBIS:
       case SupportedFormats.WAV:
       case SupportedFormats.ALAC:
-        return this._createSymphoniaPipeline(stream, type)
+        return this._createSymphoniaPipeline(stream, type, wavSeekMs)
 
       case SupportedFormats.OPUS:
         return this._createOpusPipeline(
@@ -2866,10 +2882,10 @@ class StreamAudioResource extends BaseAudioResource {
     return decoder
   }
 
-  _createSymphoniaPipeline(stream: Readable, type: string): Transform {
+  _createSymphoniaPipeline(stream: Readable, type: string, wavSeekMs = 0): Transform {
     const decoder = new SymphoniaDecoderStream({
       codecRegistryHint: _getSymphoniaCodecHint(type)
-    })
+    }, wavSeekMs)
     this.pipes?.push(decoder)
 
     pipeline(stream, decoder, (err: Error | null): void => {
@@ -3435,13 +3451,42 @@ export const createSeekeableAudioResource = async (
     }
 
     const { seekableStream } = await import('@ecliptia/seekable-stream')
-    const { stream, meta } = (await seekableStream(
-      url,
-      seekTime,
-      endTime,
-      {},
-      _createSeekableRequest(url, seekProxy, seekHeaders, player.refreshUrl)
-    )) as { stream: Readable; meta: SeekableStreamMeta }
+    const request = _createSeekableRequest(url, seekProxy, seekHeaders, player.refreshUrl)
+    const open = async (start: number, end?: number) =>
+      (await seekableStream(url, start, end, {}, request)) as {
+        stream: Readable
+        meta: SeekableStreamMeta
+      }
+    const isWav = (meta: SeekableStreamMeta): boolean =>
+      normalizeFormat(meta.codec?.container || meta.contentType) === SupportedFormats.WAV
+
+    // The seek library maps generic formats to proportional byte offsets.
+    // Starting WAV inside its data chunk discards the RIFF header and breaks
+    // the decoder. Start at zero and trim decoded frames instead, with a
+    // hard bound on extra decoding. Do not silently ignore an end position.
+    const hintedWav = seekTime > 0 &&
+      normalizeFormat(containerGuess) === SupportedFormats.WAV
+    let opened = await open(hintedWav ? 0 : seekTime, hintedWav ? undefined : endTime)
+    let wavSeekMs = 0
+    if (seekTime > 0 && isWav(opened.meta)) {
+      if (seekTime > MAX_WAV_DECODE_SEEK_MS || (endTime !== undefined && endTime > 0)) {
+        opened.stream.destroy()
+        throw new Error('WAV seek requires a position within 30 seconds and no end position')
+      }
+      if (!hintedWav) {
+        opened.stream.destroy()
+        opened = await open(0)
+        if (!isWav(opened.meta)) {
+          opened.stream.destroy()
+          throw new Error('WAV source changed while seeking')
+        }
+      }
+      wavSeekMs = seekTime
+    } else if (hintedWav) {
+      opened.stream.destroy()
+      opened = await open(seekTime, endTime)
+    }
+    const { stream, meta } = opened
 
     const passthroughStream = new PassThrough({
       highWaterMark: AUDIO_CONFIG.highWaterMark
@@ -3490,7 +3535,8 @@ export const createSeekeableAudioResource = async (
       false,
       undefined,
       _isWebmFormat(format.toLowerCase()) ? seekTime : null,
-      sourceDurationMs
+      sourceDurationMs,
+      wavSeekMs
     )
   } catch (err) {
     const cause =
